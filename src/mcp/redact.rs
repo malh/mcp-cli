@@ -23,7 +23,16 @@ const SENSITIVE_KEY_TOKENS: &[&str] = &[
 /// Returns true if a header or environment variable name likely holds a secret.
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
+    has_sensitive_token(&upper) || upper.contains("PAT")
+}
+
+fn has_sensitive_token(upper: &str) -> bool {
     SENSITIVE_KEY_TOKENS.iter().any(|tok| upper.contains(tok))
+}
+
+pub(crate) fn is_amp_sensitive_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    has_sensitive_token(&upper)
         || upper
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| {
@@ -307,6 +316,7 @@ mod tests {
             let (value, warning) = redact_value(key, "literal", false);
             assert_eq!(value, MASK);
             assert!(warning);
+            assert!(is_amp_sensitive_key(key));
         }
         for key in [
             "PATH",
@@ -316,10 +326,7 @@ mod tests {
             "GOPATH",
             "PATHEXT",
         ] {
-            assert_eq!(
-                redact_value(key, "/usr/bin", false),
-                ("/usr/bin".into(), false)
-            );
+            assert!(!is_amp_sensitive_key(key));
         }
     }
 

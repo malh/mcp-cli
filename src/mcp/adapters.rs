@@ -9,9 +9,13 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue, value};
 
 use crate::env;
 use crate::error::{McpError, Result};
-use crate::mcp::config::{dedup_clients, read_mcp_manifest, validate_mcp_server};
+use crate::mcp::config::{
+    dedup_clients, read_mcp_manifest, substitute_url_placeholders, validate_mcp_server,
+};
 use crate::mcp::path_to_slash_string;
-use crate::mcp::redact::{convert_env_refs_to_opencode, is_amp_credential_ref, is_sensitive_key};
+use crate::mcp::redact::{
+    convert_env_refs_to_opencode, is_amp_credential_ref, is_amp_sensitive_key,
+};
 use crate::mcp::types::{
     InstallScope, MCP_STATE_FILE, McpClient, McpManifest, McpServerConfig, McpSyncAction,
     McpSyncActionKind, McpSyncReport, McpTargetStatus, McpTargetSyncState, McpTransport,
@@ -274,9 +278,35 @@ fn check_amp_server(name: &str, cfg: &McpServerConfig, transport: McpTransport) 
             server: name.into(),
         });
     }
+    if is_header && let Some(url) = &cfg.url {
+        // Use a marker that can't be mistaken for bytes already present in the raw URL.
+        // The URL parser discards ASCII tabs and newlines, including in userinfo.
+        let normalized = url.replace(['\t', '\r', '\n'], "");
+        let mut marker = String::from("amp-env-reference");
+        while normalized.contains(&marker) {
+            marker.push('x');
+        }
+        let probe = substitute_url_placeholders(&normalized, |placeholder| {
+            if is_amp_credential_ref(placeholder, false) {
+                &marker
+            } else {
+                "invalid-placeholder"
+            }
+        });
+        let parsed = url::Url::parse(&probe).map_err(|err| McpError::McpInvalidServer {
+            name: name.into(),
+            reason: format!("invalid URL: {err}"),
+        })?;
+        if parsed.password().is_some_and(|password| password != marker) {
+            return Err(McpError::AmpLiteralCredential {
+                server: name.into(),
+                key: "URL password".into(),
+            });
+        }
+    }
     let values = if is_header { &cfg.headers } else { &cfg.env };
     for (key, value) in values {
-        if is_sensitive_key(key) && !is_amp_credential_ref(value, is_header) {
+        if is_amp_sensitive_key(key) && !is_amp_credential_ref(value, is_header) {
             return Err(McpError::AmpLiteralCredential {
                 server: name.into(),
                 key: key.clone(),
@@ -1004,9 +1034,10 @@ pub fn sync_mcps_with_roots(
             }
         }
 
-        // Complete independent cleanup, but do not create or update entries with invalid options.
+        // Preserve independent updates to existing managed entries, but defer new entries
+        // when any declaration is rejected.
         if !rejected.is_empty() {
-            desired_for_client.clear();
+            desired_for_client.retain(|name, _| old_managed.contains_key(name));
         }
         // 2. Create or update desired entries, respecting unmanaged collisions & drift.
         for (server_name, (rendered, desired_hash)) in desired_for_client {
@@ -1769,6 +1800,33 @@ mod tests {
         assert!(!workspace.join(".amp/settings.json").exists());
     }
 
+    #[test]
+    fn amp_url_password_must_be_an_environment_reference() {
+        for url in [
+            "https://example.com/mcp",
+            "https://user:${PASSWORD}@${MCP_HOST}/mcp",
+        ] {
+            let cfg = McpServerConfig {
+                url: Some(url.into()),
+                ..Default::default()
+            };
+            assert!(check_amp_server("docs", &cfg, McpTransport::Http).is_ok());
+        }
+        for url in [
+            "https://user:literal-password@example.com/mcp",
+            "https://user:literal-password${PASSWORD}@${MCP_HOST}/mcp",
+            "https://user:amp-env-reference@example.com/mcp",
+        ] {
+            let cfg = McpServerConfig {
+                url: Some(url.into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(check_amp_server("docs", &cfg, McpTransport::Http), Err(McpError::AmpLiteralCredential { key, .. }) if key == "URL password")
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn amp_project_sync_will_not_follow_redirects_to_global_settings() {
@@ -1801,11 +1859,14 @@ mod tests {
     }
 
     #[test]
-    fn amp_prunes_removed_entries_even_if_another_declaration_is_rejected() {
+    fn amp_updates_and_prunes_managed_entries_even_if_another_declaration_is_rejected() {
         let dir = TempDir::new().unwrap();
         let workspace = dir.path();
         let roots = McpClientRoots::for_test(workspace);
         let mut manifest = sample_manifest(vec![McpClient::Amp]);
+        manifest
+            .servers
+            .insert("status".into(), manifest.servers["docs"].clone());
         let sync = |manifest: &McpManifest| {
             write_mcp_manifest(workspace, manifest).unwrap();
             sync_mcps_with_roots(
@@ -1817,6 +1878,7 @@ mod tests {
         };
         assert!(sync(&manifest).unwrap().ok);
         manifest.servers.remove("docs");
+        manifest.servers.get_mut("status").unwrap().headers.clear();
         manifest.servers.get_mut("filesystem").unwrap().cwd = Some("/tmp/work".into());
         assert!(matches!(
             sync(&manifest),
@@ -1826,6 +1888,7 @@ mod tests {
         let value: JsonValue =
             serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert!(value["amp.mcpServers"].get("docs").is_none());
+        assert!(value["amp.mcpServers"]["status"].get("headers").is_none());
         assert_eq!(value["amp.mcpServers"]["filesystem"]["command"], "npx");
         let state = read_sync_state(workspace, InstallScope::Project).unwrap();
         assert!(!state.managed[&config_file_key(&settings)].contains_key("docs"));
