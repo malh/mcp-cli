@@ -714,7 +714,7 @@ impl McpApp {
                     Ok(c) => parsed_targets.push(c),
                     Err(_) => {
                         form.inline_error = Some(format!(
-                            "Unknown client \"{tok}\" (claude, cursor, pi, codex, opencode, vscode, antigravity)"
+                            "Unknown client \"{tok}\" (claude, cursor, pi, codex, opencode, vscode, antigravity, amp)"
                         ));
                         form.active_field = McpField::Targets;
                         return;

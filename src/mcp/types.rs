@@ -153,6 +153,9 @@ pub enum McpClient {
     #[serde(alias = "agy")]
     #[strum(to_string = "antigravity", serialize = "agy")]
     Antigravity,
+    /// Amp (`.amp/settings.json` / `~/.config/amp/settings.json`)
+    #[strum(to_string = "amp")]
+    Amp,
 }
 
 impl McpClient {
@@ -165,6 +168,7 @@ impl McpClient {
             Self::Opencode => "OpenCode",
             Self::Vscode => "VS Code",
             Self::Antigravity => "Antigravity",
+            Self::Amp => "Amp",
         }
     }
 

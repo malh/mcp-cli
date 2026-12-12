@@ -128,6 +128,10 @@ pub fn resolve_client_config_path(
         (McpClient::Antigravity, InstallScope::Global) => {
             Some(roots.home_dir.join(".gemini/config/mcp_config.json"))
         }
+        (McpClient::Amp, InstallScope::Project) => Some(workspace_dir.join(".amp/settings.json")),
+        (McpClient::Amp, InstallScope::Global) => {
+            Some(roots.xdg_config_home.join("amp/settings.json"))
+        }
     }
 }
 
@@ -172,6 +176,14 @@ pub fn detect_present_clients(
                 roots.home_dir.join(".gemini/config").is_dir()
                     || roots.home_dir.join(".gemini/antigravity-cli").is_dir()
                     || roots.home_dir.join(".gemini/antigravity").is_dir()
+            }
+            (McpClient::Amp, InstallScope::Project) => {
+                workspace_dir.join(".amp").is_dir()
+                    || workspace_dir.join(".amp/settings.json").exists()
+            }
+            (McpClient::Amp, InstallScope::Global) => {
+                roots.xdg_config_home.join("amp").is_dir()
+                    || roots.xdg_config_home.join("amp/settings.json").exists()
             }
         };
         if present {
@@ -221,6 +233,7 @@ fn json_section_key(client: McpClient) -> &'static str {
         McpClient::Opencode => "mcp",
         McpClient::Vscode => "servers",
         McpClient::Codex => "mcp_servers",
+        McpClient::Amp => "amp.mcpServers",
     }
 }
 
@@ -465,6 +478,41 @@ fn render_json_entry(
                 }
             }
             McpTransport::Sse => return None,
+        },
+        McpClient::Amp => match transport {
+            McpTransport::Stdio => {
+                if let Some(cmd) = &cfg.command {
+                    obj.insert("command".to_string(), JsonValue::String(cmd.clone()));
+                }
+                if !cfg.args.is_empty() {
+                    obj.insert(
+                        "args".to_string(),
+                        JsonValue::Array(
+                            cfg.args
+                                .iter()
+                                .map(|a| JsonValue::String(a.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
+                if let Some(cwd) = &cfg.cwd {
+                    obj.insert("cwd".to_string(), JsonValue::String(cwd.clone()));
+                }
+                if !cfg.env.is_empty() {
+                    obj.insert("env".to_string(), string_map_to_json(&cfg.env, false));
+                }
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                if let Some(url) = &cfg.url {
+                    obj.insert("url".to_string(), JsonValue::String(url.clone()));
+                }
+                if !cfg.headers.is_empty() {
+                    obj.insert(
+                        "headers".to_string(),
+                        string_map_to_json(&cfg.headers, false),
+                    );
+                }
+            }
         },
         McpClient::Codex => {
             // Canonical JSON shape mirroring the Codex TOML `[mcp_servers.<name>]` table.
@@ -1497,6 +1545,177 @@ mod tests {
         assert_eq!(
             agy_global["mcpServers"]["docs"]["url"],
             "https://example.com/mcp"
+        );
+    }
+
+    #[test]
+    fn amp_syncs_flat_dotted_key_preserves_settings_and_supports_all_transports() {
+        assert_eq!("amp".parse::<McpClient>().unwrap(), McpClient::Amp);
+        assert_eq!("AMP".parse::<McpClient>().unwrap(), McpClient::Amp);
+        assert_eq!(McpClient::Amp.to_string(), "amp");
+        assert_eq!(McpClient::Amp.label(), "Amp");
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("project");
+        let roots = McpClientRoots::for_test(dir.path());
+        xx::file::mkdirp(workspace.join(".amp")).unwrap();
+        xx::file::mkdirp(roots.xdg_config_home.join("amp")).unwrap();
+
+        assert!(
+            detect_present_clients(InstallScope::Project, &workspace, &roots)
+                .contains(&McpClient::Amp)
+        );
+        assert!(
+            detect_present_clients(InstallScope::Global, &workspace, &roots)
+                .contains(&McpClient::Amp)
+        );
+
+        // Seed existing Amp project settings with unrelated keys and an unmanaged MCP server.
+        fs::write(
+            workspace.join(".amp/settings.json"),
+            r#"{
+  "$schema": "https://ampcode.com/cli-settings.schema.json",
+  "amp.permissions": [
+    { "tool": "Bash", "action": "allow" }
+  ],
+  "amp.mcpServers": {
+    "user-custom": {
+      "command": "my-amp-mcp"
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut manifest = sample_manifest(vec![McpClient::Amp]);
+        manifest.servers.get_mut("filesystem").unwrap().cwd = Some("/tmp/work".to_string());
+        manifest.servers.insert(
+            "linear".to_string(),
+            McpServerConfig {
+                transport: Some(McpTransport::Sse),
+                url: Some("https://mcp.linear.app/sse".to_string()),
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer ${LINEAR_TOKEN}".to_string(),
+                )]),
+                ..Default::default()
+            },
+        );
+        write_mcp_manifest(&workspace, &manifest).unwrap();
+
+        let project_report = sync_mcps_with_roots(
+            &workspace,
+            InstallScope::Project,
+            &roots,
+            SyncMcpOptions::default(),
+        )
+        .unwrap();
+        assert!(project_report.ok);
+
+        let amp_project: JsonValue = serde_json::from_str(
+            &fs::read_to_string(workspace.join(".amp/settings.json")).unwrap(),
+        )
+        .unwrap();
+        // Flat dotted key "amp.mcpServers", never nested under "amp".
+        assert!(amp_project.get("amp").is_none());
+        assert_eq!(
+            amp_project["$schema"],
+            "https://ampcode.com/cli-settings.schema.json"
+        );
+        assert_eq!(amp_project["amp.permissions"][0]["tool"], "Bash");
+        assert_eq!(
+            amp_project["amp.mcpServers"]["user-custom"]["command"],
+            "my-amp-mcp"
+        );
+        // Stdio entry with command, args, cwd, env (${ENV_VAR} preserved).
+        assert_eq!(
+            amp_project["amp.mcpServers"]["filesystem"]["command"],
+            "npx"
+        );
+        assert_eq!(
+            amp_project["amp.mcpServers"]["filesystem"]["cwd"],
+            "/tmp/work"
+        );
+        assert_eq!(
+            amp_project["amp.mcpServers"]["filesystem"]["env"]["FS_TOKEN"],
+            "${FS_TOKEN}"
+        );
+        // HTTP entry with url + headers, no "type" field.
+        assert_eq!(
+            amp_project["amp.mcpServers"]["docs"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            amp_project["amp.mcpServers"]["docs"]["headers"]["Authorization"],
+            "Bearer ${DOCS_TOKEN}"
+        );
+        assert!(amp_project["amp.mcpServers"]["docs"].get("type").is_none());
+        // SSE entry with url + headers, no "type" field.
+        assert_eq!(
+            amp_project["amp.mcpServers"]["linear"]["url"],
+            "https://mcp.linear.app/sse"
+        );
+        assert_eq!(
+            amp_project["amp.mcpServers"]["linear"]["headers"]["Authorization"],
+            "Bearer ${LINEAR_TOKEN}"
+        );
+        assert!(
+            amp_project["amp.mcpServers"]["linear"]
+                .get("type")
+                .is_none()
+        );
+
+        // Removing a managed server prunes only that server while keeping unrelated settings & unmanaged entries.
+        let mut reduced = manifest.clone();
+        reduced.servers.remove("filesystem");
+        write_mcp_manifest(&workspace, &reduced).unwrap();
+        let prune_report = sync_mcps_with_roots(
+            &workspace,
+            InstallScope::Project,
+            &roots,
+            SyncMcpOptions::default(),
+        )
+        .unwrap();
+        assert!(prune_report.ok);
+        let amp_after: JsonValue = serde_json::from_str(
+            &fs::read_to_string(workspace.join(".amp/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(amp_after["amp.mcpServers"].get("filesystem").is_none());
+        assert_eq!(
+            amp_after["amp.mcpServers"]["user-custom"]["command"],
+            "my-amp-mcp"
+        );
+        assert_eq!(
+            amp_after["$schema"],
+            "https://ampcode.com/cli-settings.schema.json"
+        );
+
+        // Global scope syncs into ~/.config/amp/settings.json (via xdg_config_home).
+        let global_ws = dir.path().join("global-agents");
+        xx::file::mkdirp(&global_ws).unwrap();
+        write_mcp_manifest(&global_ws, &manifest).unwrap();
+        let global_report = sync_mcps_with_roots(
+            &global_ws,
+            InstallScope::Global,
+            &roots,
+            SyncMcpOptions::default(),
+        )
+        .unwrap();
+        assert!(global_report.ok);
+        let amp_global: JsonValue = serde_json::from_str(
+            &fs::read_to_string(roots.xdg_config_home.join("amp/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(amp_global.get("amp").is_none());
+        assert_eq!(
+            amp_global["amp.mcpServers"]["docs"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            amp_global["amp.mcpServers"]["linear"]["url"],
+            "https://mcp.linear.app/sse"
         );
     }
 }

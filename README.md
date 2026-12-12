@@ -2,12 +2,13 @@
 
 Declarative Model Context Protocol (MCP) server manager (`mcp-cli.toml`) across coding-agent clients, with health probing and an interactive TUI.
 
-Define your stdio, HTTP, and SSE MCP servers once in `mcp-cli.toml` and idempotently sync them across Antigravity, Claude Code, Cursor, Pi, Codex, OpenCode, and VS Code—without leaking plaintext secrets.
+Define your stdio, HTTP, and SSE MCP servers once in `mcp-cli.toml` and idempotently sync them across Amp, Antigravity, Claude Code, Cursor, Pi, Codex, OpenCode, and VS Code—without leaking plaintext secrets.
 
 ## Features
 
 - **Single source of truth (`mcp-cli.toml`):** Declare `stdio`, `http`, and `sse` servers once for project or global scope (`-g` / `--global`).
 - **Multi-client sync:** Idempotently syncs managed entries into client configs while preserving unmanaged entries and detecting collisions or external drift:
+  - **Amp** (`.amp/settings.json` / `~/.config/amp/settings.json`)
   - **Antigravity** (`.agents/mcp_config.json` / `~/.gemini/config/mcp_config.json`)
   - **Claude Code** (`.mcp.json` / `~/.claude.json`)
   - **Cursor** (`.cursor/mcp.json` / `~/.cursor/mcp.json`)
