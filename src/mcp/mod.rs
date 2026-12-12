@@ -1,4 +1,5 @@
 pub mod adapters;
+mod amp_settings;
 pub mod config;
 pub mod probe;
 pub mod redact;

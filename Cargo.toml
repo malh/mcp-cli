@@ -30,6 +30,9 @@ name = "mcp-cli"
 path = "src/main.rs"
 
 [dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+cap-tempfile = "4.0.3"
 comfy-table = { version = "8", features = ["custom_styling"] }
 console = "0.16"
 dirs = "7"
