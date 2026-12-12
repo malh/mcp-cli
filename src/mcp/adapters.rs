@@ -135,18 +135,27 @@ pub fn resolve_client_config_path(
     }
 }
 
-fn check_amp_settings_path(json: &Path) -> Result<()> {
-    fn exists(path: &Path) -> Result<bool> {
+fn check_amp_settings_path(json: &Path, scope: InstallScope) -> Result<()> {
+    fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
         match path.symlink_metadata() {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(McpError::io(path.display().to_string(), err)),
         }
     }
 
+    if scope == InstallScope::Project {
+        for path in json.parent().into_iter().chain([json]) {
+            if metadata(path)?.is_some_and(|meta| meta.is_symlink()) {
+                return Err(McpError::AmpProjectSymlink {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+    }
     let jsonc = json.with_extension("jsonc");
-    if exists(&jsonc)? {
-        return Err(if exists(json)? {
+    if metadata(&jsonc)?.is_some() {
+        return Err(if metadata(json)?.is_some() {
             McpError::AmbiguousAmpSettings {
                 json: json.to_path_buf(),
                 jsonc,
@@ -694,8 +703,8 @@ fn toml_value_to_json(v: &TomlValue) -> JsonValue {
     }
 }
 
-fn read_amp_settings(path: &Path) -> Result<Option<String>> {
-    check_amp_settings_path(path)?;
+fn read_amp_settings(path: &Path, scope: InstallScope) -> Result<Option<String>> {
+    check_amp_settings_path(path, scope)?;
     match std::fs::read_to_string(path) {
         Ok(raw) => Ok(Some(raw)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -712,9 +721,9 @@ enum ClientDocument {
 }
 
 impl ClientDocument {
-    fn load(client: McpClient, path: &Path) -> Result<Self> {
+    fn load(client: McpClient, path: &Path, scope: InstallScope) -> Result<Self> {
         let raw = if client == McpClient::Amp {
-            read_amp_settings(path)?
+            read_amp_settings(path, scope)?
         } else if path.exists() {
             Some(xx::file::read_to_string(path)?)
         } else {
@@ -806,7 +815,7 @@ impl ClientDocument {
         }
     }
 
-    fn save(&self, client: McpClient, path: &Path) -> Result<()> {
+    fn save(&self, client: McpClient, path: &Path, scope: InstallScope) -> Result<()> {
         if let Some(parent) = path.parent() {
             xx::file::mkdirp(parent)?;
         }
@@ -819,7 +828,7 @@ impl ClientDocument {
         }
         if client == McpClient::Amp
             && let Self::Json { snapshot, .. } = self
-            && read_amp_settings(path)? != *snapshot
+            && read_amp_settings(path, scope)? != *snapshot
         {
             return Err(McpError::AmpSettingsChanged {
                 path: path.to_path_buf(),
@@ -896,6 +905,7 @@ pub fn sync_mcps_with_roots(
         let file_key = config_file_key(&config_path);
         let path_display = config_path.display().to_string();
         let mut desired_for_client: BTreeMap<String, (JsonValue, String)> = BTreeMap::new();
+        let mut rejected = BTreeMap::new();
         for (name, cfg) in &manifest.servers {
             let targets_for_server = if explicit_filter.is_some() {
                 vec![client]
@@ -909,8 +919,11 @@ pub fn sync_mcps_with_roots(
                 continue;
             }
             let transport = validate_mcp_server(name, cfg)?;
-            if client == McpClient::Amp {
-                check_amp_server(name, cfg, transport)?;
+            if client == McpClient::Amp
+                && let Err(err) = check_amp_server(name, cfg, transport)
+            {
+                rejected.insert(name.as_str(), err);
+                continue;
             }
             let Some(rendered) = render_json_entry(client, cfg, transport) else {
                 actions.push(McpSyncAction {
@@ -932,10 +945,15 @@ pub fn sync_mcps_with_roots(
 
         let old_managed = state.managed.get(&file_key).cloned().unwrap_or_default();
         // A detected client with nothing to create or prune cannot block unrelated targets.
-        if desired_for_client.is_empty() && old_managed.is_empty() {
-            continue;
+        if old_managed.is_empty() {
+            if let Some((_, err)) = rejected.pop_first() {
+                return Err(err);
+            }
+            if desired_for_client.is_empty() {
+                continue;
+            }
         }
-        let mut doc = ClientDocument::load(client, &config_path)?;
+        let mut doc = ClientDocument::load(client, &config_path, scope)?;
         let mut dirty = false;
         let managed_map = state.managed.entry(file_key.clone()).or_default();
 
@@ -946,7 +964,9 @@ pub fn sync_mcps_with_roots(
             .collect();
 
         for (server_name, prev_hash) in previously_managed {
-            if desired_for_client.contains_key(&server_name) {
+            if desired_for_client.contains_key(&server_name)
+                || rejected.contains_key(server_name.as_str())
+            {
                 continue;
             }
             let existing_hash = doc.get_entry_hash(client, &server_name);
@@ -984,6 +1004,10 @@ pub fn sync_mcps_with_roots(
             }
         }
 
+        // Complete independent cleanup, but do not create or update entries with invalid options.
+        if !rejected.is_empty() {
+            desired_for_client.clear();
+        }
         // 2. Create or update desired entries, respecting unmanaged collisions & drift.
         for (server_name, (rendered, desired_hash)) in desired_for_client {
             let existing_hash = doc.get_entry_hash(client, &server_name);
@@ -1084,11 +1108,14 @@ pub fn sync_mcps_with_roots(
         }
 
         if dirty && !options.dry_run {
-            doc.save(client, &config_path)?;
+            doc.save(client, &config_path, scope)?;
         }
         // Record completed clients before another client can fail to load or save.
         if ownership_changed && !options.dry_run {
             write_sync_state(workspace_dir, scope, &state)?;
+        }
+        if let Some((_, err)) = rejected.pop_first() {
+            return Err(err);
         }
     }
 
@@ -1125,7 +1152,7 @@ pub(crate) fn inspect_client_targets(
         for client in targets {
             let entry = loaded_docs.entry(client).or_insert_with(|| {
                 resolve_client_config_path(client, scope, workspace_dir, roots).map(|p| {
-                    let loaded = ClientDocument::load(client, &p);
+                    let loaded = ClientDocument::load(client, &p, scope);
                     (p, loaded)
                 })
             });
@@ -1742,16 +1769,78 @@ mod tests {
         assert!(!workspace.join(".amp/settings.json").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn amp_project_sync_will_not_follow_redirects_to_global_settings() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("project");
+        let roots = McpClientRoots::for_test(dir.path());
+        let global = roots.xdg_config_home.join("amp/settings.json");
+        xx::file::mkdirp(global.parent().unwrap()).unwrap();
+        fs::write(&global, "{}\n").unwrap();
+        write_mcp_manifest(&workspace, &sample_manifest(vec![McpClient::Amp])).unwrap();
+        let sync = || {
+            sync_mcps_with_roots(
+                &workspace,
+                InstallScope::Project,
+                &roots,
+                SyncMcpOptions::default(),
+            )
+        };
+        let project_amp = workspace.join(".amp");
+        std::os::unix::fs::symlink(global.parent().unwrap(), &project_amp).unwrap();
+        assert!(matches!(sync(), Err(McpError::AmpProjectSymlink { path }) if path == project_amp));
+        fs::remove_file(&project_amp).unwrap();
+        fs::create_dir(&project_amp).unwrap();
+        let project_settings = project_amp.join("settings.json");
+        std::os::unix::fs::symlink(&global, &project_settings).unwrap();
+        assert!(
+            matches!(sync(), Err(McpError::AmpProjectSymlink { path }) if path == project_settings)
+        );
+        assert_eq!(fs::read_to_string(global).unwrap(), "{}\n");
+    }
+
+    #[test]
+    fn amp_prunes_removed_entries_even_if_another_declaration_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let mut manifest = sample_manifest(vec![McpClient::Amp]);
+        let sync = |manifest: &McpManifest| {
+            write_mcp_manifest(workspace, manifest).unwrap();
+            sync_mcps_with_roots(
+                workspace,
+                InstallScope::Project,
+                &roots,
+                SyncMcpOptions::default(),
+            )
+        };
+        assert!(sync(&manifest).unwrap().ok);
+        manifest.servers.remove("docs");
+        manifest.servers.get_mut("filesystem").unwrap().cwd = Some("/tmp/work".into());
+        assert!(matches!(
+            sync(&manifest),
+            Err(McpError::AmpUnsupportedCwd { .. })
+        ));
+        let settings = workspace.join(".amp/settings.json");
+        let value: JsonValue =
+            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(value["amp.mcpServers"].get("docs").is_none());
+        assert_eq!(value["amp.mcpServers"]["filesystem"]["command"], "npx");
+        let state = read_sync_state(workspace, InstallScope::Project).unwrap();
+        assert!(!state.managed[&config_file_key(&settings)].contains_key("docs"));
+    }
+
     #[test]
     fn amp_refuses_to_overwrite_settings_that_changed_after_loading() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, "{}\n").unwrap();
-        let doc = ClientDocument::load(McpClient::Amp, &path).unwrap();
+        let doc = ClientDocument::load(McpClient::Amp, &path, InstallScope::Project).unwrap();
         let newer = "{\"amp.showCosts\":false}\n";
         fs::write(&path, newer).unwrap();
         assert!(matches!(
-            doc.save(McpClient::Amp, &path),
+            doc.save(McpClient::Amp, &path, InstallScope::Project),
             Err(McpError::AmpSettingsChanged { .. })
         ));
         assert_eq!(fs::read_to_string(path).unwrap(), newer);

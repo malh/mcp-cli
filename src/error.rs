@@ -157,6 +157,13 @@ pub enum McpError {
     )]
     AmpSettingsChanged { path: PathBuf },
 
+    #[error("Cannot sync project Amp settings through symlink {}", path.display())]
+    #[diagnostic(
+        code(mcp::sync::amp_project_symlink),
+        help("Use regular project settings files or select global scope explicitly")
+    )]
+    AmpProjectSymlink { path: PathBuf },
+
     #[error(transparent)]
     #[diagnostic(code(mcp::io))]
     Xx(#[from] xx::XXError),
