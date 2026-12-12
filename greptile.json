@@ -1,0 +1,7 @@
+{
+  "strictness": 1,
+  "commentTypes": ["logic", "syntax"],
+  "triggerOnUpdates": true,
+  "ignorePatterns": "Cargo.lock\ndocs/**\ncompletions/**\n*.usage.kdl",
+  "instructions": "Focus on correctness, cross-file regressions, client sync collision/drift safety, secret redaction (no plaintext secret leakage), and panic-free Rust error handling. Ignore formatting or style nits already enforced by rustfmt/clippy/ast-grep."
+}

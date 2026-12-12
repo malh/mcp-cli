@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: false
+  path_filters:
+    - "!Cargo.lock"
+    - "!docs/**"
+    - "!completions/**"
+    - "!*.usage.kdl"
+  path_instructions:
+    - path: "src/**/*.rs"
+      instructions: >-
+        Enforce Rust CLI best practices: return typed miette/thiserror errors
+        instead of panicking or using unwrap()/expect() in non-test code; read
+        environment variables via src/env.rs rather than std::env::var directly;
+        avoid println!/eprintln! in core library modules; preserve secret
+        redaction and ${ENV_VAR} placeholder handling without leaking plaintext
+        secrets to logs, TUI, or client configs.
+    - path: "src/cli/**/*.rs"
+      instructions: >-
+        Verify any new or modified subcommand is classified in
+        src/cli/command_effects.rs and covered by tests/cli_spec.rs.
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+
+chat:
+  auto_reply: true
