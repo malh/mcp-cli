@@ -135,6 +135,29 @@ pub fn resolve_client_config_path(
     }
 }
 
+fn check_amp_settings_path(json: &Path) -> Result<()> {
+    fn exists(path: &Path) -> Result<bool> {
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(McpError::io(path.display().to_string(), err)),
+        }
+    }
+
+    let jsonc = json.with_extension("jsonc");
+    if exists(&jsonc)? {
+        return Err(if exists(json)? {
+            McpError::AmbiguousAmpSettings {
+                json: json.to_path_buf(),
+                jsonc,
+            }
+        } else {
+            McpError::AmpJsoncSettings { path: jsonc }
+        });
+    }
+    Ok(())
+}
+
 /// Auto-detects coding-agent clients that already have a config file or directory in `scope`.
 pub fn detect_present_clients(
     scope: InstallScope,
@@ -177,14 +200,8 @@ pub fn detect_present_clients(
                     || roots.home_dir.join(".gemini/antigravity-cli").is_dir()
                     || roots.home_dir.join(".gemini/antigravity").is_dir()
             }
-            (McpClient::Amp, InstallScope::Project) => {
-                workspace_dir.join(".amp").is_dir()
-                    || workspace_dir.join(".amp/settings.json").exists()
-            }
-            (McpClient::Amp, InstallScope::Global) => {
-                roots.xdg_config_home.join("amp").is_dir()
-                    || roots.xdg_config_home.join("amp/settings.json").exists()
-            }
+            (McpClient::Amp, _) => resolve_client_config_path(client, scope, workspace_dir, roots)
+                .is_some_and(|path| path.is_file() || path.with_extension("jsonc").is_file()),
         };
         if present {
             detected.push(client);
@@ -661,6 +678,9 @@ enum ClientDocument {
 
 impl ClientDocument {
     fn load(client: McpClient, path: &Path) -> Result<Self> {
+        if client == McpClient::Amp {
+            check_amp_settings_path(path)?;
+        }
         if !path.exists() {
             return Ok(match client {
                 McpClient::Codex => Self::Toml(DocumentMut::new()),
@@ -876,6 +896,7 @@ pub fn sync_mcps_with_roots(
             desired_for_client.insert(name.clone(), (rendered, digest));
         }
 
+        let old_managed = state.managed.get(&file_key).cloned().unwrap_or_default();
         let managed_map = state.managed.entry(file_key.clone()).or_default();
 
         // 1. Prune servers we previously managed that are no longer desired for this client.
@@ -1017,17 +1038,21 @@ pub fn sync_mcps_with_roots(
             }
         }
 
+        let ownership_changed = *managed_map != old_managed;
         if managed_map.is_empty() {
             state.managed.remove(&file_key);
         }
 
         if dirty && !options.dry_run {
+            if client == McpClient::Amp {
+                check_amp_settings_path(&config_path)?;
+            }
             doc.save(&config_path)?;
         }
-    }
-
-    if !options.dry_run {
-        write_sync_state(workspace_dir, scope, &state)?;
+        // Record completed clients before another client can fail to load or save.
+        if ownership_changed && !options.dry_run {
+            write_sync_state(workspace_dir, scope, &state)?;
+        }
     }
 
     Ok(McpSyncReport {
@@ -1552,6 +1577,60 @@ mod tests {
     }
 
     #[test]
+    fn amp_refuses_jsonc_and_ambiguous_settings_in_both_scopes() {
+        for scope in [InstallScope::Project, InstallScope::Global] {
+            let dir = TempDir::new().unwrap();
+            let workspace = dir.path().join("workspace");
+            let roots = McpClientRoots::for_test(dir.path());
+            write_mcp_manifest(&workspace, &sample_manifest(vec![McpClient::Amp])).unwrap();
+            let json =
+                resolve_client_config_path(McpClient::Amp, scope, &workspace, &roots).unwrap();
+            let jsonc = json.with_extension("jsonc");
+            let original = "{ // keep this comment\n  \"amp.mcpServers\": {\"docs\": {\"command\": \"custom\"}}\n}\n";
+            xx::file::mkdirp(json.parent().unwrap()).unwrap();
+            fs::write(&jsonc, original).unwrap();
+            assert!(detect_present_clients(scope, &workspace, &roots).contains(&McpClient::Amp));
+            let sync =
+                || sync_mcps_with_roots(&workspace, scope, &roots, SyncMcpOptions::default());
+            assert!(matches!(sync(), Err(McpError::AmpJsoncSettings { path }) if path == jsonc));
+            assert!(!json.exists());
+
+            fs::write(&json, "{}\n").unwrap();
+            assert!(matches!(sync(), Err(McpError::AmbiguousAmpSettings { .. })));
+            assert_eq!(fs::read_to_string(&json).unwrap(), "{}\n");
+            assert_eq!(fs::read_to_string(&jsonc).unwrap(), original);
+            assert!(!state_file_path(&workspace, scope).exists());
+        }
+    }
+
+    #[test]
+    fn amp_load_failure_does_not_lose_ownership_of_earlier_writes() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        write_mcp_manifest(
+            workspace,
+            &sample_manifest(vec![McpClient::Claude, McpClient::Amp]),
+        )
+        .unwrap();
+        let settings = workspace.join(".amp/settings.json");
+        xx::file::mkdirp(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, "malformed").unwrap();
+        let sync = || {
+            sync_mcps_with_roots(
+                workspace,
+                InstallScope::Project,
+                &roots,
+                SyncMcpOptions::default(),
+            )
+        };
+        assert!(matches!(sync(), Err(McpError::McpClientJson { .. })));
+        assert!(workspace.join(".mcp.json").is_file());
+        fs::write(&settings, "{}").unwrap();
+        assert!(sync().unwrap().ok);
+    }
+
+    #[test]
     fn amp_syncs_flat_dotted_key_preserves_settings_and_supports_all_transports() {
         assert_eq!("amp".parse::<McpClient>().unwrap(), McpClient::Amp);
         assert_eq!("AMP".parse::<McpClient>().unwrap(), McpClient::Amp);
@@ -1565,11 +1644,11 @@ mod tests {
         xx::file::mkdirp(roots.xdg_config_home.join("amp")).unwrap();
 
         assert!(
-            detect_present_clients(InstallScope::Project, &workspace, &roots)
+            !detect_present_clients(InstallScope::Project, &workspace, &roots)
                 .contains(&McpClient::Amp)
         );
         assert!(
-            detect_present_clients(InstallScope::Global, &workspace, &roots)
+            !detect_present_clients(InstallScope::Global, &workspace, &roots)
                 .contains(&McpClient::Amp)
         );
 
@@ -1590,6 +1669,11 @@ mod tests {
 "#,
         )
         .unwrap();
+
+        assert!(
+            detect_present_clients(InstallScope::Project, &workspace, &roots)
+                .contains(&McpClient::Amp)
+        );
 
         let mut manifest = sample_manifest(vec![McpClient::Amp]);
         manifest.servers.get_mut("filesystem").unwrap().cwd = Some("/tmp/work".to_string());

@@ -8,7 +8,7 @@ Define your stdio, HTTP, and SSE MCP servers once in `mcp-cli.toml` and idempote
 
 - **Single source of truth (`mcp-cli.toml`):** Declare `stdio`, `http`, and `sse` servers once for project or global scope (`-g` / `--global`).
 - **Multi-client sync:** Idempotently syncs managed entries into client configs while preserving unmanaged entries and detecting collisions or external drift:
-  - **Amp** (`.amp/settings.json` / `~/.config/amp/settings.json`)
+  - **Amp** (`.amp/settings.json` / `$XDG_CONFIG_HOME/amp/settings.json`, usually `~/.config/amp/settings.json`). Amp auto-detection requires a settings file, not just an `.amp` or `amp` directory. Sync refuses to write if `settings.jsonc` exists, so it won't shadow or remove commented settings.
   - **Antigravity** (`.agents/mcp_config.json` / `~/.gemini/config/mcp_config.json`)
   - **Claude Code** (`.mcp.json` / `~/.claude.json`)
   - **Cursor** (`.cursor/mcp.json` / `~/.cursor/mcp.json`)
