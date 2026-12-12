@@ -272,6 +272,18 @@ fn json_section_key(client: McpClient) -> &'static str {
     }
 }
 
+pub(super) fn validate_amp_autosync(
+    name: &str,
+    cfg: &McpServerConfig,
+    manifest: &McpManifest,
+) -> Result<()> {
+    // Amp is never an auto-detected default; only the manifest can opt into it here.
+    if cfg.enabled && server_targets(cfg, &manifest.targets).contains(&McpClient::Amp) {
+        check_amp_server(name, cfg, validate_mcp_server(name, cfg)?)?;
+    }
+    Ok(())
+}
+
 fn check_amp_server(name: &str, cfg: &McpServerConfig, transport: McpTransport) -> Result<()> {
     let is_header = transport != McpTransport::Stdio;
     if !is_header && cfg.cwd.is_some() {
@@ -298,13 +310,28 @@ fn check_amp_server(name: &str, cfg: &McpServerConfig, transport: McpTransport) 
         };
         const FIRST: &str = "amp-env-reference-a";
         const SECOND: &str = "amp-env-reference-b";
-        if let Some(password) = parse(FIRST)?.password()
-            && (password != FIRST || parse(SECOND)?.password() != Some(SECOND))
+        let first = parse(FIRST)?;
+        let second = parse(SECOND)?;
+        if let Some(password) = first.password()
+            && (password != FIRST || second.password() != Some(SECOND))
         {
             return Err(McpError::AmpLiteralCredential {
                 server: name.into(),
                 key: "URL password".into(),
             });
+        }
+        for ((key, value), (second_key, second_value)) in
+            first.query_pairs().zip(second.query_pairs())
+        {
+            if (is_amp_sensitive_key(&key) || is_amp_sensitive_key(&second_key))
+                && !value.is_empty()
+                && (value != FIRST || second_value != SECOND)
+            {
+                return Err(McpError::AmpLiteralCredential {
+                    server: name.into(),
+                    key: "URL query parameter".into(),
+                });
+            }
         }
     }
     let values = if is_header { &cfg.headers } else { &cfg.env };
@@ -982,7 +1009,7 @@ pub fn sync_mcps_with_roots(
 
         let path_display = config_path.display().to_string();
         let mut desired_for_client: BTreeMap<String, (JsonValue, String)> = BTreeMap::new();
-        let mut rejected = BTreeMap::new();
+        let mut rejected = BTreeSet::new();
         for (name, cfg) in &manifest.servers {
             let targets_for_server = if explicit_filter.is_some() {
                 vec![client]
@@ -999,7 +1026,15 @@ pub fn sync_mcps_with_roots(
             if client == McpClient::Amp
                 && let Err(err) = check_amp_server(name, cfg, transport)
             {
-                rejected.insert(name.as_str(), err);
+                ok = false;
+                rejected.insert(name.as_str());
+                actions.push(McpSyncAction {
+                    client,
+                    path: path_display.clone(),
+                    server: name.clone(),
+                    action: McpSyncActionKind::Skipped,
+                    detail: Some(err.to_string()),
+                });
                 continue;
             }
             let Some(rendered) = render_json_entry(client, cfg, transport) else {
@@ -1022,18 +1057,19 @@ pub fn sync_mcps_with_roots(
 
         let file_key = match managed_file_key(client, &config_path, scope) {
             Ok(key) => key,
-            Err(_) if desired_for_client.is_empty() && rejected.is_empty() => continue,
+            Err(_)
+                if explicit_filter.is_none()
+                    && desired_for_client.is_empty()
+                    && rejected.is_empty() =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let mut old_managed = state.managed.get(&file_key).cloned().unwrap_or_default();
         // A detected client with nothing to create or prune cannot block unrelated targets.
-        if old_managed.is_empty() {
-            if let Some((_, err)) = rejected.pop_first() {
-                return Err(err);
-            }
-            if desired_for_client.is_empty() {
-                continue;
-            }
+        if old_managed.is_empty() && (desired_for_client.is_empty() || !rejected.is_empty()) {
+            continue;
         }
         let mut doc = ClientDocument::load(client, &config_path, scope, workspace_dir)?;
         if doc.file_key(&config_path) != file_key {
@@ -1058,7 +1094,7 @@ pub fn sync_mcps_with_roots(
 
         for (server_name, prev_hash) in previously_managed {
             if desired_for_client.contains_key(&server_name)
-                || rejected.contains_key(server_name.as_str())
+                || rejected.contains(server_name.as_str())
             {
                 continue;
             }
@@ -1226,9 +1262,6 @@ pub fn sync_mcps_with_roots(
                 write_sync_state(workspace_dir, scope, &state)?;
             }
         }
-        if let Some((_, err)) = rejected.pop_first() {
-            return Err(err);
-        }
     }
 
     Ok(McpSyncReport {
@@ -1311,6 +1344,10 @@ pub(crate) fn inspect_client_targets(
                         Some(
                             "disabled in mcp-cli.toml — run `skills mcp sync` to prune".to_string(),
                         ),
+                    ),
+                    (Some(_), None) if client == McpClient::Amp => (
+                        McpTargetSyncState::Collision,
+                        Some("disabled in mcp-cli.toml but still configured in Amp; remove the unmanaged entry from Amp settings".to_string()),
                     ),
                     _ => (McpTargetSyncState::Disabled, None),
                 };
@@ -1860,26 +1897,30 @@ mod tests {
                 SyncMcpOptions::default(),
             )
         };
+        let assert_rejected = |manifest: &McpManifest, key: &str| {
+            let report = sync(manifest).unwrap();
+            assert!(!report.ok);
+            assert!(report.actions.iter().any(|action| {
+                action.action == McpSyncActionKind::Skipped
+                    && action
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains(key))
+            }));
+        };
         let stdio = manifest.servers.get_mut("filesystem").unwrap();
         stdio.cwd = Some("/tmp/work".into());
-        assert!(matches!(
-            sync(&manifest),
-            Err(McpError::AmpUnsupportedCwd { .. })
-        ));
+        assert_rejected(&manifest, "cwd");
         let stdio = manifest.servers.get_mut("filesystem").unwrap();
         stdio.cwd = None;
         stdio.env.insert("FS_TOKEN".into(), "literal".into());
-        assert!(
-            matches!(sync(&manifest), Err(McpError::AmpLiteralCredential { key, .. }) if key == "FS_TOKEN")
-        );
+        assert_rejected(&manifest, "FS_TOKEN");
         manifest.servers.remove("filesystem");
         manifest.servers.get_mut("docs").unwrap().headers.insert(
             "Authorization".into(),
             "Bearer ${DOCS_TOKEN}:literal".into(),
         );
-        assert!(
-            matches!(sync(&manifest), Err(McpError::AmpLiteralCredential { key, .. }) if key == "Authorization")
-        );
+        assert_rejected(&manifest, "Authorization");
         assert!(!workspace.join(".amp/settings.json").exists());
     }
 
@@ -1909,6 +1950,49 @@ mod tests {
                 matches!(check_amp_server("docs", &cfg, McpTransport::Http), Err(McpError::AmpLiteralCredential { key, .. }) if key == "URL password")
             );
         }
+    }
+
+    #[test]
+    fn amp_url_query_credentials_require_a_reference_and_add_validates_before_saving() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let add = |url: &str| {
+            crate::mcp::add_mcp_with_roots(
+                workspace,
+                InstallScope::Project,
+                "docs",
+                McpServerConfig {
+                    url: Some(url.into()),
+                    targets: Some(vec![McpClient::Amp]),
+                    ..Default::default()
+                },
+                true,
+                &roots,
+            )
+        };
+        for url in [
+            "https://example.com/?api_key=literal",
+            "https://example.com/?api%5Fkey=amp-env-reference-a",
+            "https://example.com/?access_token=%24%7BTOKEN%7D",
+        ] {
+            assert!(
+                matches!(add(url), Err(McpError::AmpLiteralCredential { key, .. }) if key == "URL query parameter")
+            );
+            assert!(read_mcp_manifest(workspace).unwrap().is_none());
+        }
+        assert!(
+            add("https://example.com/?api_key=${TOKEN}&mode=compat")
+                .unwrap()
+                .sync_report
+                .unwrap()
+                .ok
+        );
+        assert!(
+            fs::read_to_string(workspace.join(".amp/settings.json"))
+                .unwrap()
+                .contains("api_key=${TOKEN}")
+        );
     }
 
     #[test]
@@ -2026,10 +2110,28 @@ mod tests {
         manifest.servers.remove("docs");
         manifest.servers.get_mut("status").unwrap().headers.clear();
         manifest.servers.get_mut("filesystem").unwrap().cwd = Some("/tmp/work".into());
-        assert!(matches!(
-            sync(&manifest),
-            Err(McpError::AmpUnsupportedCwd { .. })
-        ));
+        write_mcp_manifest(workspace, &manifest).unwrap();
+        let preview = sync_mcps_with_roots(
+            workspace,
+            InstallScope::Project,
+            &roots,
+            SyncMcpOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let actual = sync(&manifest).unwrap();
+        for report in [preview, actual] {
+            assert!(!report.ok);
+            for kind in [
+                McpSyncActionKind::Skipped,
+                McpSyncActionKind::Updated,
+                McpSyncActionKind::Pruned,
+            ] {
+                assert!(report.actions.iter().any(|action| action.action == kind));
+            }
+        }
         let settings = workspace.join(".amp/settings.json");
         let value: JsonValue =
             serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
@@ -2094,6 +2196,13 @@ mod tests {
             let replacement = path.with_extension("replacement");
             fs::write(&replacement, &original).unwrap();
             fs::rename(&replacement, &path).unwrap();
+
+            let mut disabled = manifest.clone();
+            for server in disabled.servers.values_mut() {
+                server.enabled = false;
+            }
+            let statuses = inspect_client_targets(workspace, scope, &disabled, &roots).unwrap();
+            assert_eq!(statuses["docs"][0].state, McpTargetSyncState::Collision);
 
             let report = sync(SyncMcpOptions {
                 dry_run: true,
@@ -2197,6 +2306,20 @@ mod tests {
         write_mcp_manifest(workspace, &manifest).unwrap();
         std::os::unix::fs::symlink("settings.json", &settings).unwrap();
         assert!(sync().unwrap().ok);
+        manifest.servers.clear();
+        write_mcp_manifest(workspace, &manifest).unwrap();
+        assert!(
+            sync_mcps_with_roots(
+                workspace,
+                InstallScope::Global,
+                &roots,
+                SyncMcpOptions {
+                    targets: vec![McpClient::Amp],
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
         fs::remove_file(&settings).unwrap();
         std::os::unix::fs::symlink(&claude, &settings).unwrap();
         assert!(sync().unwrap().ok);

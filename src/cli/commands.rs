@@ -683,12 +683,18 @@ fn print_sync_summary_line(report: &McpSyncReport) {
             )
         })
         .count();
-    if conflicts > 0 {
+    let rejected = report
+        .actions
+        .iter()
+        .filter(|a| a.client == McpClient::Amp && a.action == McpSyncActionKind::Skipped)
+        .count();
+    if !report.ok {
         println!(
-            "  {} synced {} change(s), {} conflict(s) (run `mcp-cli sync` for details)",
+            "  {} synced {} change(s), {} conflict(s), {} rejected (run `mcp-cli sync` for details)",
             ui::warn("sync:"),
             changed,
-            conflicts
+            conflicts,
+            rejected
         );
     } else if !report.targets.is_empty() {
         let targets: Vec<&str> = report.targets.iter().map(|t| t.label()).collect();

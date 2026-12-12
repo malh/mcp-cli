@@ -36,7 +36,10 @@ pub(crate) fn is_amp_sensitive_key(key: &str) -> bool {
         || upper
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| {
-                part != "PATHEXT" && part.strip_suffix("PATH").unwrap_or(part).contains("PAT")
+                matches!(
+                    part,
+                    "PAT" | "GITHUBPAT" | "AZUREDEVPAT" | "AZUREDEVPATVALUE"
+                )
             })
 }
 
@@ -325,6 +328,7 @@ mod tests {
             "CLASSPATH",
             "GOPATH",
             "PATHEXT",
+            "COMPAT_MODE",
         ] {
             assert!(!is_amp_sensitive_key(key));
         }

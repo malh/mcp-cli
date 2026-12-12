@@ -821,8 +821,18 @@ impl McpApp {
                             )
                         })
                         .count();
-                    self.status_is_error = conflicts > 0;
-                    self.status_message = if conflicts > 0 {
+                    let rejection = report
+                        .actions
+                        .iter()
+                        .find(|action| {
+                            action.client == McpClient::Amp
+                                && action.action == McpSyncActionKind::Skipped
+                        })
+                        .and_then(|action| action.detail.as_deref());
+                    self.status_is_error = !report.ok;
+                    self.status_message = if let Some(detail) = rejection {
+                        format!("MCP sync: {changed} change(s); {detail}")
+                    } else if conflicts > 0 {
                         format!("MCP sync: {changed} change(s), {conflicts} conflict(s)")
                     } else if report.targets.is_empty() {
                         "MCP sync: no target clients detected or configured".to_string()
