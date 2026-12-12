@@ -164,7 +164,7 @@ mise run render
 
 Configure `RELEASE_PLZ_TOKEN` with repository Contents and Pull requests write access so release PR updates trigger CI. Without it, release PR creation is skipped. Tags drive versioning; crates.io publishing is optional and uses `CARGO_REGISTRY_TOKEN`.
 
-If a tag was created but no Release run started, dispatch **Release** with the existing tag. If a run already started, check which destinations published and rerun failed jobs rather than moving the tag.
+If release-plz created a tag but no Release run started, use `gh workflow run release.yml --ref vX.Y.Z` to dispatch at that tag. Running at the tag keeps the GitHub build attestation tied to the same source commit as the artifacts. If a run already started, check which destinations published and retry failed jobs rather than moving the tag.
 
 ## License
 
