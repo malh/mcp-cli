@@ -21,7 +21,7 @@ Add a stdio, HTTP, or SSE MCP server to mcp-cli.toml
 - **`-H --header <HEADER:VALUE>`** — HTTP header (HEADER:VALUE, prefer ${ENV_VAR} references)
 - **`-t --target <TARGET>`** — Override target coding-agent clients for this server
 
-  **Choices:** `claude`, `cursor`, `pi`, `codex`, `opencode`, `vscode`
+  **Choices:** `claude`, `cursor`, `pi`, `codex`, `opencode`, `vscode`, `antigravity`, `amp`
 - **`-d --description <TEXT>`** — Human-readable server description
 - **`--disabled`** — Add the server in a disabled state
 - **`--no-sync`** — Write mcp-cli.toml without syncing into target client configs

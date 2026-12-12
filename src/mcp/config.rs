@@ -129,10 +129,10 @@ pub fn validate_mcp_server(name: &str, cfg: &McpServerConfig) -> Result<McpTrans
 
 fn validate_remote_url(name: &str, raw_url: &str) -> Result<()> {
     // Allow `${VAR}` placeholders in URLs during static validation by substituting a safe token.
-    let probe_url = substitute_url_placeholders(raw_url);
+    let probe_url = substitute_url_placeholders(raw_url, |_| "placeholder");
     let parsed = Url::parse(&probe_url).map_err(|e| McpError::McpInvalidServer {
         name: name.to_string(),
-        reason: format!("invalid URL \"{raw_url}\": {e}"),
+        reason: format!("invalid URL: {e}"),
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(McpError::McpInvalidServer {
@@ -146,13 +146,16 @@ fn validate_remote_url(name: &str, raw_url: &str) -> Result<()> {
     if parsed.host_str().is_none() {
         return Err(McpError::McpInvalidServer {
             name: name.to_string(),
-            reason: format!("URL \"{raw_url}\" must include a host"),
+            reason: "URL must include a host".to_string(),
         });
     }
     Ok(())
 }
 
-fn substitute_url_placeholders(raw: &str) -> String {
+pub(crate) fn substitute_url_placeholders<'a>(
+    raw: &str,
+    mut substitute: impl FnMut(&str) -> &'a str,
+) -> String {
     let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -163,8 +166,12 @@ fn substitute_url_placeholders(raw: &str) -> String {
             while end < bytes.len() && bytes[end] != b'}' {
                 end += 1;
             }
-            if end < bytes.len() && end > start {
-                out.push_str("placeholder");
+            if end == bytes.len() {
+                out.push_str(&raw[i..]);
+                break;
+            }
+            if end > start {
+                out.push_str(substitute(&raw[i..=end]));
                 i = end + 1;
                 continue;
             }
@@ -186,7 +193,7 @@ pub(crate) fn dedup_clients(clients: &[McpClient]) -> Vec<McpClient> {
     out
 }
 
-fn normalize_server(cfg: &McpServerConfig) -> McpServerConfig {
+pub(super) fn normalize_server(cfg: &McpServerConfig) -> McpServerConfig {
     let command = cfg
         .command
         .as_deref()

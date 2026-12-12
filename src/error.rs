@@ -122,6 +122,55 @@ pub enum McpError {
     )]
     McpClientJson { path: PathBuf, reason: String },
 
+    #[error("Cannot sync Amp: {} uses the unsupported JSONC settings format", path.display())]
+    #[diagnostic(
+        code(mcp::sync::amp_jsonc),
+        help("Use settings.json for Amp sync after safely converting your JSONC settings")
+    )]
+    AmpJsoncSettings { path: PathBuf },
+
+    #[error("Cannot sync Amp: both {} and {} exist", json.display(), jsonc.display())]
+    #[diagnostic(
+        code(mcp::sync::ambiguous_amp_settings),
+        help("Consolidate your Amp settings into a single settings.json before syncing")
+    )]
+    AmbiguousAmpSettings { json: PathBuf, jsonc: PathBuf },
+
+    #[error("Cannot sync `{server}` to Amp: Amp does not support stdio `cwd`")]
+    #[diagnostic(
+        code(mcp::sync::amp_cwd),
+        help("Remove `cwd` or route this server to a client that supports it")
+    )]
+    AmpUnsupportedCwd { server: String },
+
+    #[error("Cannot sync `{server}` to Amp: `{key}` must not contain a literal credential")]
+    #[diagnostic(
+        code(mcp::sync::amp_literal_credential),
+        help("Use a ${{VAR}} reference for the credential")
+    )]
+    AmpLiteralCredential { server: String, key: String },
+
+    #[error("Cannot sync global Amp settings to the project settings path {}", path.display())]
+    #[diagnostic(
+        code(mcp::sync::amp_global_project_destination),
+        help("Use separate settings files for project and global Amp sync")
+    )]
+    AmpGlobalProjectDestination { path: PathBuf },
+
+    #[error("Amp settings changed while syncing: {}", path.display())]
+    #[diagnostic(
+        code(mcp::sync::amp_settings_changed),
+        help("Retry sync after saving your Amp settings")
+    )]
+    AmpSettingsChanged { path: PathBuf },
+
+    #[error("Cannot sync project Amp settings through symlink {}", path.display())]
+    #[diagnostic(
+        code(mcp::sync::amp_project_symlink),
+        help("Use regular project settings files or select global scope explicitly")
+    )]
+    AmpProjectSymlink { path: PathBuf },
+
     #[error(transparent)]
     #[diagnostic(code(mcp::io))]
     Xx(#[from] xx::XXError),

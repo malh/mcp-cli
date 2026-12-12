@@ -2,12 +2,14 @@
 
 Declarative Model Context Protocol (MCP) server manager (`mcp-cli.toml`) across coding-agent clients, with health probing and an interactive TUI.
 
-Define your stdio, HTTP, and SSE MCP servers once in `mcp-cli.toml` and idempotently sync them across Antigravity, Claude Code, Cursor, Pi, Codex, OpenCode, and VS Code—without leaking plaintext secrets.
+Define your stdio, HTTP, and SSE MCP servers once in `mcp-cli.toml` and idempotently sync them across Amp, Antigravity, Claude Code, Cursor, Pi, Codex, OpenCode, and VS Code. Use environment references to keep credentials out of plaintext config files.
 
 ## Features
 
 - **Single source of truth (`mcp-cli.toml`):** Declare `stdio`, `http`, and `sse` servers once for project or global scope (`-g` / `--global`).
 - **Multi-client sync:** Idempotently syncs managed entries into client configs while preserving unmanaged entries and detecting collisions or external drift:
+  - **Amp** (`.amp/settings.json` / `$XDG_CONFIG_HOME/amp/settings.json`, usually `~/.config/amp/settings.json`). Select `amp` explicitly in `targets` or with `--target amp`. Amp sync refuses `settings.jsonc`, stdio `cwd`, and literal values for likely credential keys in environment variables, headers, and URL query parameters; use references such as `${API_TOKEN}`. Avoid editing Amp settings while sync is running: writes are atomic but Amp and the CLI do not share a lock. Replacing the settings file (including an editor’s atomic save) does not carry over ownership. On filesystems without creation timestamps, in-place edits can also invalidate ownership. On Unix, sync writes Amp settings with owner-only permissions (`0600`), including when the global path links to a dotfiles file. Global sync refuses links to `.amp/settings.json`: the project and global scopes must use separate files because they track ownership separately.
+    - To recover after a replacement, verify and remove individual stale entries in Amp settings before syncing normally. If you prefer force adoption, preview with `mcp-cli sync --target amp --force --dry-run` in the intended scope and review every action first. `--target amp` overrides manifest target lists, and `--force` can overwrite entries as well as adopt them. Use the same recovery steps if the settings write succeeded but saving the ownership state failed.
   - **Antigravity** (`.agents/mcp_config.json` / `~/.gemini/config/mcp_config.json`)
   - **Claude Code** (`.mcp.json` / `~/.claude.json`)
   - **Cursor** (`.cursor/mcp.json` / `~/.cursor/mcp.json`)

@@ -27,7 +27,7 @@ pub struct RunContext {
 ///
 /// Manages MCP servers in `mcp-cli.toml` (project or global `~/.agents/mcp-cli.toml`) and
 /// idempotently syncs them into Claude Code, Cursor, Pi, Codex, OpenCode, VS Code,
-/// and Antigravity without clobbering unmanaged user entries.
+/// Antigravity, and Amp without clobbering unmanaged user entries.
 #[derive(Debug, DeriveCli)]
 #[usage(
     name = "mcp-cli",

@@ -1,4 +1,5 @@
 pub mod adapters;
+mod amp_settings;
 pub mod config;
 pub mod probe;
 pub mod redact;
@@ -12,7 +13,7 @@ use crate::env;
 use crate::error::{McpError, Result};
 use crate::mcp::adapters::{
     McpClientRoots, SyncMcpOptions, effective_default_targets, inspect_client_targets,
-    sync_mcps_with_roots,
+    sync_mcps_with_roots, validate_amp_autosync,
 };
 use crate::mcp::config::{
     get_mcp_manifest_path, normalized_mcp_name, read_mcp_manifest, validate_mcp_server,
@@ -198,6 +199,9 @@ pub fn add_mcp_with_roots(
     let (_, header_warnings) = redact_map(&cfg.headers, true);
     warnings.extend(header_warnings);
 
+    if auto_sync {
+        validate_amp_autosync(name, &cfg, &manifest)?;
+    }
     manifest.servers.insert(name.to_string(), cfg);
     write_mcp_manifest(workspace_dir, &manifest)?;
 
@@ -281,6 +285,9 @@ pub fn update_mcp_with_roots(
     let (_, header_warnings) = redact_map(&cfg.headers, true);
     warnings.extend(header_warnings);
 
+    if auto_sync {
+        validate_amp_autosync(new_name, &cfg, &manifest)?;
+    }
     manifest.servers.insert(new_name.to_string(), cfg);
     write_mcp_manifest(workspace_dir, &manifest)?;
 
@@ -386,6 +393,9 @@ pub fn set_mcp_enabled_with_roots(
         });
     };
     server.enabled = enabled;
+    if auto_sync && let Some(server) = manifest.servers.get(name) {
+        validate_amp_autosync(name, server, &manifest)?;
+    }
     write_mcp_manifest(workspace_dir, &manifest)?;
 
     let sync_report = if auto_sync {

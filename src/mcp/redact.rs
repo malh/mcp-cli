@@ -16,7 +16,6 @@ const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "COOKIE",
     "PRIVATE",
     "BEARER",
-    "PAT",
     "APIKEY",
     "SESSION",
 ];
@@ -24,7 +23,40 @@ const SENSITIVE_KEY_TOKENS: &[&str] = &[
 /// Returns true if a header or environment variable name likely holds a secret.
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
+    has_sensitive_token(&upper) || upper.contains("PAT")
+}
+
+fn has_sensitive_token(upper: &str) -> bool {
     SENSITIVE_KEY_TOKENS.iter().any(|tok| upper.contains(tok))
+}
+
+pub(crate) fn is_amp_sensitive_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    has_sensitive_token(&upper)
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| {
+                matches!(
+                    part,
+                    "PAT" | "GITHUBPAT" | "AZUREDEVPAT" | "AZUREDEVPATVALUE"
+                )
+            })
+}
+
+/// Whether a sensitive Amp value is empty or supplied by a single reference.
+pub(crate) fn is_amp_credential_ref(value: &str, is_header: bool) -> bool {
+    let value = value.trim();
+    let reference = if is_header {
+        split_auth_scheme(value).map_or(value, |(_, reference)| reference)
+    } else {
+        value
+    };
+    value.is_empty()
+        || (is_header && reference == "${amp:id-token}")
+        || reference
+            .strip_prefix("${")
+            .and_then(|var| var.strip_suffix('}'))
+            .is_some_and(is_valid_env_ident)
 }
 
 /// Extracts all valid `${VAR}` environment variable names referenced inside `value`.
@@ -279,6 +311,27 @@ mod tests {
             convert_env_refs_to_opencode("Bearer ${DOCS_TOKEN}"),
             "Bearer {env:DOCS_TOKEN}"
         );
+    }
+
+    #[test]
+    fn masks_pat_credentials_without_mistaking_path_keys_for_tokens() {
+        for key in ["GITHUBPAT", "AzureDevPAT", "GITHUB_PAT", "AzureDevPATValue"] {
+            let (value, warning) = redact_value(key, "literal", false);
+            assert_eq!(value, MASK);
+            assert!(warning);
+            assert!(is_amp_sensitive_key(key));
+        }
+        for key in [
+            "PATH",
+            "NODE_PATH",
+            "PYTHONPATH",
+            "CLASSPATH",
+            "GOPATH",
+            "PATHEXT",
+            "COMPAT_MODE",
+        ] {
+            assert!(!is_amp_sensitive_key(key));
+        }
     }
 
     #[test]
