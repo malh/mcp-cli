@@ -6,25 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: Existing version tag to publish (e.g. v0.2.0)
-        required: true
-        type: string
-  workflow_call:
-    inputs:
-      tag:
-        description: "Git tag to build and release (e.g. v0.2.0)"
-        required: true
-        type: string
       commit:
-        description: Commit that release-plz tagged
-        required: true
+        description: Expected tag commit (optional for manual recovery)
+        required: false
         type: string
-    secrets:
-      HOMEBREW_TAP_TOKEN:
-        required: false
-      CARGO_REGISTRY_TOKEN:
-        required: false
 
 permissions:
   contents: write
@@ -34,21 +19,27 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BIN_NAME: mcp-cli
-  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
   source:
     name: Verify release source
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     outputs:
       commit: ${{ steps.verify.outputs.commit }}
     steps:
+      - name: Require a version tag event
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || "$RELEASE_TAG" != v* ]]; then
+            echo '::error::Run the Release workflow at a version tag, not a branch.'
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Without an input, checkout uses the tag event's ref and SHA.
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
       - name: Verify tag, commit, and package version
         id: verify
@@ -71,6 +62,30 @@ jobs:
               raise SystemExit('Release tag and Cargo.toml package name/version do not match')
           PY
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Require CI and Security on the tagged main commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          for _ in {1..40}; do
+            ready=true
+            for workflow in ci.yml security.yml; do
+              result=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+                -f head_sha="$SOURCE_COMMIT" -f event=push -f branch=main -F per_page=1 \
+                --jq '.workflow_runs[0].conclusion // empty')
+              case "$result" in
+                success) ;;
+                '') ready=false ;;
+                *) echo "::error::$workflow concluded $result for $SOURCE_COMMIT"; exit 1 ;;
+              esac
+            done
+            if [ "$ready" = true ]; then exit 0; fi
+            sleep 15
+          done
+          echo "::error::CI and Security must pass for $SOURCE_COMMIT before publishing."
+          exit 1
 
   build:
     name: Build (${{ matrix.target }})
@@ -171,6 +186,8 @@ jobs:
     name: Update Homebrew Tap
     needs: publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Check Homebrew tap token
         id: check
@@ -182,19 +199,50 @@ jobs:
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/download-artifact@v8
-        if: steps.check.outputs.enabled == 'true'
-        with:
-          path: artifacts
-          merge-multiple: true
       - uses: actions/checkout@v7
         if: steps.check.outputs.enabled == 'true'
         with:
           repository: ${{ github.repository_owner }}/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
-      - name: Render Homebrew formula
+      - name: Protect newer Homebrew formula versions
+        id: version
         if: steps.check.outputs.enabled == 'true'
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          def semver(value):
+              match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?', value)
+              if not match:
+                  raise SystemExit(f'Unrecognized Homebrew version: {value!r}')
+              major, minor, patch, pre = match.groups()
+              identifiers = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                                  for part in pre.split('.')) if pre else ()
+              return int(major), int(minor), int(patch), pre is None, identifiers
+
+          candidate = os.environ['RELEASE_TAG'].removeprefix('v')
+          formula = Path('tap/Formula') / (os.environ['BIN_NAME'] + '.rb')
+          if formula.exists():
+              versions = re.findall(r'^\s*version "([^"\n]+)"\s*$', formula.read_text(), re.MULTILINE)
+              if len(versions) != 1:
+                  raise SystemExit('Expected one explicit version in the Homebrew formula')
+              current = versions[0]
+              if semver(current) > semver(candidate):
+                  print(f'Skipping Homebrew: {current} is newer than {candidate}')
+                  raise SystemExit(0)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print('update=true', file=out)
+          PY
+      - uses: actions/download-artifact@v8
+        if: steps.version.outputs.update == 'true'
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Render Homebrew formula
+        if: steps.version.outputs.update == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -247,13 +295,14 @@ jobs:
           end
           EOF
       - name: Commit and push formula
-        if: steps.check.outputs.enabled == 'true'
+        if: steps.version.outputs.update == 'true'
         working-directory: tap
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "Formula/${BIN_NAME}.rb"
           git diff --cached --quiet || git commit -m "chore(${BIN_NAME}): update formula to ${RELEASE_TAG}"
+          # Never force-push. If the tap advanced after the version check, rerun this job.
           git push
 
   crates:

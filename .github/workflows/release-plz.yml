@@ -49,20 +49,73 @@ jobs:
           printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"
 
   release-artifacts:
-    name: Build & Publish Release
+    name: Start release workflow at the tag
     needs: release-plz-release
     if: needs.release-plz-release.outputs.releases_created == 'true'
+    runs-on: ubuntu-latest
+    # GitHub does not offer a workflow-specific dispatch permission.
+    # Keep Actions write out of the job that observes the release result.
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    uses: ./.github/workflows/release.yml
-    with:
-      tag: ${{ needs.release-plz-release.outputs.tag }}
-      commit: ${{ needs.release-plz-release.outputs.commit }}
-    secrets:
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      actions: write
+    outputs:
+      run_id: ${{ steps.dispatch.outputs.run_id }}
+    steps:
+      - name: Dispatch Release
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-plz-release.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.release-plz-release.outputs.commit }}
+        # workflow_dispatch can trigger another workflow with GITHUB_TOKEN.
+        run: |
+          set -euo pipefail
+          response=$(jq -n --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" \
+            '{ref: $tag, inputs: {commit: $commit}, return_run_details: true}' | \
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/dispatches" --input -)
+          run_id=$(jq -er '.workflow_run_id | select(type == "number" and . > 0)' <<< "$response")
+          run_url=$(jq -er '.html_url | select(type == "string" and length > 0)' <<< "$response")
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          printf 'Release %s: [run %s](%s)\n' "$RELEASE_TAG" "$run_id" "$run_url" >> "$GITHUB_STEP_SUMMARY"
+
+  release-result:
+    name: Confirm Release completed
+    needs: release-artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+    steps:
+      - name: Check dispatched Release outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.release-artifacts.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          endpoint="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          deadline=$((SECONDS + 2400))
+          while (( SECONDS < deadline )); do
+            if ! response=$(curl --silent --show-error --max-time 10 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              --write-out '\n%{http_code}' "$endpoint"); then
+              sleep 20
+              continue
+            fi
+            status=${response##*$'\n'}
+            case "$status" in
+              200) ;;
+              404|408|429|5??) sleep 20; continue ;;
+              *) echo "::error::Could not read Release run $RUN_ID (HTTP $status)."; exit 1 ;;
+            esac
+            conclusion=$(jq -r '.conclusion // empty' <<< "${response%$'\n'*}")
+            case "$conclusion" in
+              success) exit 0 ;;
+              '') sleep 20 ;;
+              *) echo "::error::Dispatched Release run $RUN_ID concluded $conclusion."; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for Release run $RUN_ID. Check that run before retrying."
+          exit 1
 
   release-plz-pr:
     name: Release-plz PR
