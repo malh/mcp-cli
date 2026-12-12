@@ -25,8 +25,10 @@ jobs:
   source:
     name: Verify release source
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     outputs:
       commit: ${{ steps.verify.outputs.commit }}
     steps:
@@ -60,6 +62,30 @@ jobs:
               raise SystemExit('Release tag and Cargo.toml package name/version do not match')
           PY
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Require CI and Security on the tagged main commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          for _ in {1..40}; do
+            ready=true
+            for workflow in ci.yml security.yml; do
+              result=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+                -f head_sha="$SOURCE_COMMIT" -f event=push -f branch=main -F per_page=1 \
+                --jq '.workflow_runs[0].conclusion // empty')
+              case "$result" in
+                success) ;;
+                '') ready=false ;;
+                *) echo "::error::$workflow concluded $result for $SOURCE_COMMIT"; exit 1 ;;
+              esac
+            done
+            if [ "$ready" = true ]; then exit 0; fi
+            sleep 15
+          done
+          echo "::error::CI and Security must pass for $SOURCE_COMMIT before publishing."
+          exit 1
 
   build:
     name: Build (${{ matrix.target }})
