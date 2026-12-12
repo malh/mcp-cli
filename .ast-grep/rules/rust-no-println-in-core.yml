@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ast-grep/ast-grep/main/schemas/rule.json
+id: rust-no-println-in-core
+language: Rust
+severity: error
+message: Avoid direct stdout/stderr printing in core modules; use log macros or return structured results to src/cli/
+files:
+  - src/**/*.rs
+ignores:
+  - "**/src/main.rs"
+  - "**/src/logger.rs"
+  - "**/src/ui.rs"
+  - "**/src/cli/**"
+rule:
+  any:
+    - pattern: println!($$$)
+    - pattern: eprintln!($$$)
+    - pattern: print!($$$)
+    - pattern: eprint!($$$)

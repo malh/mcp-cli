@@ -1,0 +1,7 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ast-grep/ast-grep/main/schemas/rule.json
+id: rust-no-dbg
+language: Rust
+severity: error
+message: Remove leftover dbg! macro (use log::debug! or log::trace! instead)
+rule:
+  pattern: dbg!($$$)

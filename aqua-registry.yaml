@@ -1,0 +1,22 @@
+packages:
+  - type: github_release
+    repo_owner: malh
+    repo_name: mcp-cli
+    description: Declarative MCP server manager (mcp-cli.toml) across coding-agent clients with interactive TUI
+    asset: mcp-cli-{{.Version}}-{{.Arch}}-{{.OS}}.tar.gz
+    format: tar.gz
+    files:
+      - name: mcp-cli
+        src: mcp-cli-{{.Version}}-{{.Arch}}-{{.OS}}/mcp-cli
+    replacements:
+      amd64: x86_64
+      arm64: aarch64
+      darwin: apple-darwin
+      linux: unknown-linux-gnu
+    supported_envs:
+      - darwin
+      - linux
+    checksum:
+      type: github_release
+      asset: SHA256SUMS
+      algorithm: sha256

@@ -1,0 +1,55 @@
+[env]
+_.path = ["{{config_root}}/target/debug"]
+
+[tools]
+hk = "latest"
+pkl = "latest"
+taplo = "latest"
+usage = "latest"
+
+[tasks.build]
+description = "Build debug mcp-cli binary"
+run = "cargo build"
+
+[tasks."build:release"]
+description = "Build release mcp-cli binary"
+run = "cargo build --release"
+
+[tasks.test]
+description = "Run unit and CLI spec tests for mcp-cli"
+run = "cargo test"
+
+[tasks.clippy]
+description = "Lint mcp-cli with clippy (-D warnings)"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks."render:usage"]
+description = "Regenerate and lint mcp-cli.usage.kdl from the compiled Rust CLI"
+depends = ["build"]
+run = [
+  "./target/debug/mcp-cli usage > mcp-cli.usage.kdl",
+  "usage lint mcp-cli.usage.kdl",
+]
+
+[tasks."render:completions"]
+description = "Regenerate shell completion scripts from mcp-cli.usage.kdl"
+depends = ["render:usage"]
+run = """
+mkdir -p completions
+usage generate completion bash mcp-cli --file mcp-cli.usage.kdl > completions/mcp-cli.bash
+usage generate completion zsh mcp-cli --file mcp-cli.usage.kdl > completions/_mcp-cli
+usage generate completion fish mcp-cli --file mcp-cli.usage.kdl > completions/mcp-cli.fish
+"""
+
+[tasks."render:docs"]
+description = "Regenerate markdown CLI docs from mcp-cli.usage.kdl"
+depends = ["render:usage"]
+run = "usage generate markdown --file mcp-cli.usage.kdl --multi --out-dir docs"
+
+[tasks.render]
+description = "Regenerate and lint Usage spec, shell completions, and markdown docs"
+depends = ["render:usage", "render:completions", "render:docs"]
+
+[tasks.ci]
+description = "Run full CI check for mcp-cli (build, clippy, test)"
+depends = ["build", "clippy", "test"]

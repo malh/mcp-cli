@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ast-grep/ast-grep/main/schemas/rule.json
+id: rust-no-direct-env-var
+language: Rust
+severity: error
+message: Centralize environment variables in src/env.rs instead of calling std::env::var directly
+files:
+  - src/**/*.rs
+ignores:
+  - "**/src/env.rs"
+rule:
+  any:
+    - pattern: std::env::var($$$)
+    - pattern: std::env::var_os($$$)
+    - pattern: std::env::vars()
+    - pattern: std::env::args()
+    - pattern: env::var($$$)
+    - pattern: env::var_os($$$)
+    - pattern: env::vars()
+    - pattern: env::args()
+    - pattern: crate::env::var($$$)
+    - pattern: crate::env::var_os($$$)
+    - pattern: crate::env::vars()
+    - pattern: crate::env::args()

@@ -1,0 +1,100 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+local linters = new Mapping<String, Step> {
+  ["cargo-fmt"] {
+    glob = List("**/*.rs")
+    check = new CommandSpec {
+      command = "cargo fmt --all -- --check"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "cargo fmt --all"
+      effect = "write"
+    }
+  }
+
+  ["cargo-check"] {
+    profiles = List("!slow")
+    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock")
+    check = new CommandSpec {
+      command = "cargo check --quiet --all-targets"
+      effect = "write"
+    }
+  }
+
+  ["cargo-clippy"] {
+    profiles = List("slow")
+    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", "clippy.toml")
+    check = new CommandSpec {
+      command = "cargo clippy --quiet --all-targets -- -D warnings"
+      effect = "write"
+    }
+  }
+
+  ["ast-grep"] {
+    glob = List("src/**/*.rs", "tests/**/*.rs", ".ast-grep/rules/**/*.yml")
+    check = new CommandSpec {
+      command = "ast-grep scan --error"
+      effect = "read"
+    }
+  }
+
+  ["usage-lint"] {
+    glob = List("mcp-cli.usage.kdl")
+    check = new CommandSpec {
+      command = "usage lint mcp-cli.usage.kdl"
+      effect = "read"
+    }
+  }
+
+  ["taplo"] {
+    glob = List("**/*.toml")
+    exclude = List("Cargo.lock", "target/**")
+    check = new CommandSpec {
+      command = "taplo fmt --check {{files}} && taplo check {{files}}"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "taplo fmt {{files}} && taplo check {{files}}"
+      effect = "write"
+    }
+  }
+
+  ["newlines"] = (Builtins.newlines) {
+    exclude = List("target/**", "completions/**", "docs/**")
+  }
+
+  ["trailing-whitespace"] = (Builtins.trailing_whitespace) {
+    exclude = List("target/**", "completions/**", "docs/**")
+  }
+}
+
+fail_fast = false
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stash = "git"
+    steps = linters
+  }
+
+  ["pre-push"] {
+    steps = linters
+  }
+
+  ["commit-msg"] {
+    steps {
+      ["conventional-commit"] = Builtins.check_conventional_commit
+    }
+  }
+
+  ["check"] {
+    steps = linters
+  }
+
+  ["fix"] {
+    fix = true
+    steps = linters
+  }
+}

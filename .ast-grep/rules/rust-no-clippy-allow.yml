@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ast-grep/ast-grep/main/schemas/rule.json
+id: rust-no-clippy-allow
+language: Rust
+severity: error
+message: Do not suppress clippy lints with #[allow(clippy::...)] or #[expect(clippy::...)]; refactor the code instead
+rule:
+  all:
+    - regex: "clippy::"
+    - any:
+        - pattern: "#[allow($$$)]"
+        - pattern: "#![allow($$$)]"
+        - pattern: "#[expect($$$)]"
+        - pattern: "#![expect($$$)]"

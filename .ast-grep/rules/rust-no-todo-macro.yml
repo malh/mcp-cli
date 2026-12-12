@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ast-grep/ast-grep/main/schemas/rule.json
+id: rust-no-todo-macro
+language: Rust
+severity: error
+message: Do not leave todo!() or unimplemented!() placeholders in Rust source code
+files:
+  - src/**/*.rs
+rule:
+  any:
+    - pattern: todo!($$$)
+    - pattern: unimplemented!($$$)

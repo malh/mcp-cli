@@ -1,0 +1,7 @@
+# Configuration for `cargo clippy`.
+# https://doc.rust-lang.org/clippy/configuration.html
+disallowed-methods = [
+  { path = "std::env::vars", reason = "panics on non-UTF-8 environment variables; use std::env::vars_os()" },
+  { path = "std::env::args", reason = "panics on non-UTF-8 arguments; use std::env::args_os()" },
+  { path = "std::process::exit", reason = "skips destructors; propagate ExitCode to the binary boundary in main()" },
+]
