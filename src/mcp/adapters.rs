@@ -228,12 +228,20 @@ fn config_file_key(path: &Path) -> String {
     path_to_slash_string(path)
 }
 
+fn amp_file_key(path: &Path) -> String {
+    // Treat Amp's JSON section as a separate ownership namespace even when another
+    // adapter shares the file. Preserve OS path bytes rather than normalizing them.
+    format!("amp:{}", hex::encode(path.as_os_str().as_encoded_bytes()))
+}
+
 fn managed_file_key(client: McpClient, path: &Path, scope: InstallScope) -> Result<String> {
-    if client == McpClient::Amp && scope == InstallScope::Global {
-        return amp_settings::global_destination(path)
-            .map(|destination| config_file_key(&destination));
+    match (client, scope) {
+        (McpClient::Amp, InstallScope::Global) => {
+            amp_settings::global_destination(path).map(|destination| amp_file_key(&destination))
+        }
+        (McpClient::Amp, InstallScope::Project) => Ok(amp_file_key(path)),
+        _ => Ok(config_file_key(path)),
     }
-    Ok(config_file_key(path))
 }
 
 fn json_section_key(client: McpClient) -> &'static str {
@@ -772,7 +780,11 @@ impl ClientDocument {
             Self::Json {
                 global_amp: Some(destination),
                 ..
-            } => config_file_key(destination),
+            } => amp_file_key(destination),
+            Self::Json {
+                project_amp: Some(_),
+                ..
+            } => amp_file_key(path),
             _ => config_file_key(path),
         }
     }
@@ -937,7 +949,6 @@ pub fn sync_mcps_with_roots(
             continue;
         };
 
-        let file_key = managed_file_key(client, &config_path, scope)?;
         let path_display = config_path.display().to_string();
         let mut desired_for_client: BTreeMap<String, (JsonValue, String)> = BTreeMap::new();
         let mut rejected = BTreeMap::new();
@@ -978,6 +989,11 @@ pub fn sync_mcps_with_roots(
             desired_for_client.insert(name.clone(), (rendered, digest));
         }
 
+        let file_key = match managed_file_key(client, &config_path, scope) {
+            Ok(key) => key,
+            Err(_) if desired_for_client.is_empty() && rejected.is_empty() => continue,
+            Err(error) => return Err(error),
+        };
         let old_managed = state.managed.get(&file_key).cloned().unwrap_or_default();
         // A detected client with nothing to create or prune cannot block unrelated targets.
         if old_managed.is_empty() {
@@ -1946,7 +1962,7 @@ mod tests {
         assert!(value["amp.mcpServers"]["status"].get("headers").is_none());
         assert_eq!(value["amp.mcpServers"]["filesystem"]["command"], "npx");
         let state = read_sync_state(workspace, InstallScope::Project).unwrap();
-        assert!(!state.managed[&config_file_key(&settings)].contains_key("docs"));
+        assert!(!state.managed[&amp_file_key(&settings)].contains_key("docs"));
     }
 
     #[cfg(unix)]
@@ -1957,9 +1973,10 @@ mod tests {
         let roots = McpClientRoots::for_test(workspace);
         let settings = roots.xdg_config_home.join("amp/settings.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        let old_target = settings.with_file_name("dotfiles.json");
+        let old_target = settings.with_file_name("real").join("dotfiles.json");
         let new_target = settings.with_file_name("other.json");
-        std::os::unix::fs::symlink("dotfiles.json", &settings).unwrap();
+        std::os::unix::fs::symlink("real", settings.with_file_name("alias")).unwrap();
+        std::os::unix::fs::symlink("alias/dotfiles.json", &settings).unwrap();
         let scope = InstallScope::Global;
         let sync = || sync_mcps_with_roots(workspace, scope, &roots, SyncMcpOptions::default());
         write_mcp_manifest(workspace, &sample_manifest(vec![McpClient::Amp])).unwrap();
@@ -1975,11 +1992,46 @@ mod tests {
         assert_eq!(fs::read_to_string(&new_target).unwrap(), original);
 
         fs::remove_file(&settings).unwrap();
-        std::os::unix::fs::symlink("dotfiles.json", &settings).unwrap();
+        std::os::unix::fs::symlink("alias/dotfiles.json", &settings).unwrap();
         assert!(sync().unwrap().ok);
         let value: JsonValue =
             serde_json::from_str(&fs::read_to_string(old_target).unwrap()).unwrap();
         assert!(value["amp.mcpServers"].as_object().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amp_keeps_other_clients_ownership_separate_and_skips_unused_invalid_links() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let settings = roots.xdg_config_home.join("amp/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let claude = roots.home_dir.join(".claude.json");
+        // Amp is listed as a default, but each server explicitly targets Claude.
+        let mut manifest = sample_manifest(vec![McpClient::Amp]);
+        for server in manifest.servers.values_mut() {
+            server.targets = Some(vec![McpClient::Claude]);
+        }
+        let sync = || {
+            sync_mcps_with_roots(
+                workspace,
+                InstallScope::Global,
+                &roots,
+                SyncMcpOptions::default(),
+            )
+        };
+        write_mcp_manifest(workspace, &manifest).unwrap();
+        std::os::unix::fs::symlink("settings.json", &settings).unwrap();
+        assert!(sync().unwrap().ok);
+        fs::remove_file(&settings).unwrap();
+        std::os::unix::fs::symlink(&claude, &settings).unwrap();
+        assert!(sync().unwrap().ok);
+        manifest.servers.clear();
+        write_mcp_manifest(workspace, &manifest).unwrap();
+        assert!(sync().unwrap().ok);
+        let json: JsonValue = serde_json::from_str(&fs::read_to_string(claude).unwrap()).unwrap();
+        assert!(json["mcpServers"].as_object().unwrap().is_empty());
     }
 
     #[test]

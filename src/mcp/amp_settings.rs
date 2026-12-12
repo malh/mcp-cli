@@ -111,12 +111,7 @@ impl ProjectAmpSettings {
     fn verify_directory(&self, directory: &Dir) -> Result<()> {
         let current =
             Self::open_directory(&self.workspace, &self.path)?.ok_or_else(|| self.changed())?;
-        let original = directory.dir_metadata().map_err(|err| self.io(err))?;
-        let current = current.dir_metadata().map_err(|err| self.io(err))?;
-        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
-            return Err(self.changed());
-        }
-        Ok(())
+        verify_directory_identity(&self.path, directory, &current)
     }
 
     fn changed(&self) -> McpError {
@@ -131,39 +126,34 @@ impl ProjectAmpSettings {
 }
 
 pub(super) fn global_destination(path: &Path) -> Result<PathBuf> {
-    let mut current = path.to_path_buf();
-    for _ in 0..40 {
-        let Some(meta) = present(current.symlink_metadata(), &current)? else {
-            // A dangling link still identifies a file we may initialize.
-            return canonicalize_allow_missing(&current);
-        };
-        if !meta.is_symlink() {
-            return current
-                .canonicalize()
-                .map_err(|err| McpError::io(current.display().to_string(), err));
-        }
-        let target = current
-            .read_link()
-            .map_err(|err| McpError::io(current.display().to_string(), err))?;
-        current.set_file_name(target);
-    }
-    Err(McpError::io(
-        path.display().to_string(),
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "too many Amp settings symlinks",
-        ),
-    ))
+    canonicalize_allow_missing(path, &mut 40)
 }
 
-fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf> {
+fn canonicalize_allow_missing(path: &Path, links: &mut u32) -> Result<PathBuf> {
     if let Some(canonical) = present(path.canonicalize(), path)? {
         return Ok(canonical);
     }
-    match path.parent().zip(path.file_name()) {
-        Some((parent, name)) => Ok(canonicalize_allow_missing(parent)?.join(name)),
-        None => Ok(path.to_path_buf()),
+    let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+        return Ok(path.to_path_buf());
+    };
+    let parent = canonicalize_allow_missing(parent, links)?;
+    let candidate = parent.join(name);
+    if present(candidate.symlink_metadata(), &candidate)?.is_some_and(|meta| meta.is_symlink()) {
+        *links = links.checked_sub(1).ok_or_else(|| {
+            McpError::io(
+                path.display().to_string(),
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "too many Amp settings symlinks",
+                ),
+            )
+        })?;
+        let target = candidate
+            .read_link()
+            .map_err(|err| McpError::io(candidate.display().to_string(), err))?;
+        return canonicalize_allow_missing(&parent.join(target), links);
     }
+    Ok(candidate)
 }
 
 pub(super) fn read_global(path: &Path, destination: &Path) -> Result<Option<String>> {
@@ -204,7 +194,30 @@ pub(super) fn save_global(
             path: path.to_path_buf(),
         });
     }
-    temp.replace(name).map_err(io)
+    let verify = || {
+        if global_destination(path)? != destination {
+            return Err(McpError::AmpSettingsChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        let current = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io)?;
+        verify_directory_identity(path, &directory, &current)
+    };
+    verify()?;
+    temp.replace(name).map_err(io)?;
+    verify()
+}
+
+fn verify_directory_identity(path: &Path, original: &Dir, current: &Dir) -> Result<()> {
+    let io = |err| McpError::io(path.display().to_string(), err);
+    let original = original.dir_metadata().map_err(io)?;
+    let current = current.dir_metadata().map_err(io)?;
+    if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+        return Err(McpError::AmpSettingsChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
 fn stage<'a>(directory: &'a Dir, path: &Path, rendered: &str) -> Result<TempFile<'a>> {
