@@ -61,8 +61,22 @@ struct McpSyncState {
     version: u32,
     #[serde(default)]
     managed: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    amp_file_identities: BTreeMap<String, String>,
+}
+
+impl McpSyncState {
+    fn amp_identity_key(file_key: &str) -> String {
+        // Keep this in `managed` so pre-Amp binaries preserve it when updating state.
+        format!("{file_key}:identity")
+    }
+
+    fn matches_amp_identity(&self, file_key: &str, identity: Option<&str>) -> bool {
+        identity.is_some_and(|identity| {
+            self.managed
+                .get(&Self::amp_identity_key(file_key))
+                .and_then(|record| record.get("file"))
+                .is_some_and(|saved| saved == identity)
+        })
+    }
 }
 
 fn default_state_version() -> u32 {
@@ -266,25 +280,27 @@ fn check_amp_server(name: &str, cfg: &McpServerConfig, transport: McpTransport) 
         });
     }
     if is_header && let Some(url) = &cfg.url {
-        // Use a marker that can't be mistaken for bytes already present in the raw URL.
-        // The URL parser discards ASCII tabs and newlines, including in userinfo.
+        // A literal password can match one marker, but cannot follow both substitutions.
+        // Equal-length markers keep validation linear even with many placeholders.
         let normalized = url.replace(['\t', '\r', '\n'], "");
-        let mut marker = String::from("amp-env-reference");
-        while normalized.contains(&marker) {
-            marker.push('x');
-        }
-        let probe = substitute_url_placeholders(&normalized, |placeholder| {
-            if is_amp_credential_ref(placeholder, false) {
-                &marker
-            } else {
-                "invalid-placeholder"
-            }
-        });
-        let parsed = url::Url::parse(&probe).map_err(|err| McpError::McpInvalidServer {
-            name: name.into(),
-            reason: format!("invalid URL: {err}"),
-        })?;
-        if parsed.password().is_some_and(|password| password != marker) {
+        let parse = |marker| {
+            let probe = substitute_url_placeholders(&normalized, |placeholder| {
+                if is_amp_credential_ref(placeholder, false) {
+                    marker
+                } else {
+                    "invalid-placeholder"
+                }
+            });
+            url::Url::parse(&probe).map_err(|err| McpError::McpInvalidServer {
+                name: name.into(),
+                reason: format!("invalid URL: {err}"),
+            })
+        };
+        const FIRST: &str = "amp-env-reference-a";
+        const SECOND: &str = "amp-env-reference-b";
+        if let Some(password) = parse(FIRST)?.password()
+            && (password != FIRST || parse(SECOND)?.password() != Some(SECOND))
+        {
             return Err(McpError::AmpLiteralCredential {
                 server: name.into(),
                 key: "URL password".into(),
@@ -1024,15 +1040,10 @@ pub fn sync_mcps_with_roots(
             return Err(McpError::AmpSettingsChanged { path: config_path });
         }
         let mut dirty = false;
-        let managed_map = state.managed.entry(file_key.clone()).or_default();
         let stale_ownership = client == McpClient::Amp
             && !old_managed.is_empty()
-            && !doc.amp_identity().is_some_and(|identity| {
-                state
-                    .amp_file_identities
-                    .get(&file_key)
-                    .is_some_and(|saved| saved == identity)
-            });
+            && !state.matches_amp_identity(&file_key, doc.amp_identity());
+        let managed_map = state.managed.entry(file_key.clone()).or_default();
         if stale_ownership {
             warnings.push(format!("{path_display}: Amp settings file identity changed or was not recorded; previous entries will not be treated as managed"));
             managed_map.clear();
@@ -1188,7 +1199,11 @@ pub fn sync_mcps_with_roots(
         let ownership_changed = stale_ownership || *managed_map != old_managed;
         if managed_map.is_empty() {
             state.managed.remove(&file_key);
-            state.amp_file_identities.remove(&file_key);
+            if client == McpClient::Amp {
+                state
+                    .managed
+                    .remove(&McpSyncState::amp_identity_key(&file_key));
+            }
         }
 
         if !options.dry_run {
@@ -1201,7 +1216,10 @@ pub fn sync_mcps_with_roots(
             if let Some(identity) = published
                 && state.managed.contains_key(&file_key)
             {
-                state.amp_file_identities.insert(file_key, identity);
+                state.managed.insert(
+                    McpSyncState::amp_identity_key(&file_key),
+                    BTreeMap::from([("file".to_string(), identity)]),
+                );
             }
             // Record completed clients before another client can fail to load or save.
             if ownership_changed || amp_replaced {
@@ -1277,12 +1295,7 @@ pub(crate) fn inspect_client_targets(
 
             let file_key = doc.file_key(path);
             let matching_file = client != McpClient::Amp
-                || doc.amp_identity().is_some_and(|identity| {
-                    state
-                        .amp_file_identities
-                        .get(&file_key)
-                        .is_some_and(|saved| saved == identity)
-                });
+                || state.matches_amp_identity(&file_key, doc.amp_identity());
             let managed_prev = state
                 .managed
                 .get(&file_key)
@@ -1885,7 +1898,8 @@ mod tests {
         for url in [
             "https://user:literal-password@example.com/mcp",
             "https://user:literal-password${PASSWORD}@${MCP_HOST}/mcp",
-            "https://user:amp-env-reference@example.com/mcp",
+            "https://user:amp-env-reference-a@example.com/mcp",
+            "https://user:amp-env-reference-b@example.com/mcp",
         ] {
             let cfg = McpServerConfig {
                 url: Some(url.into()),
@@ -1895,6 +1909,23 @@ mod tests {
                 matches!(check_amp_server("docs", &cfg, McpTransport::Http), Err(McpError::AmpLiteralCredential { key, .. }) if key == "URL password")
             );
         }
+    }
+
+    #[test]
+    fn amp_url_validation_accepts_long_marker_like_paths() {
+        let cfg = McpServerConfig {
+            url: Some(format!(
+                "https://user:${{PASSWORD}}@example.com/amp-env-reference{}",
+                "x".repeat(65_536)
+            )),
+            ..Default::default()
+        };
+        assert!(check_amp_server("docs", &cfg, McpTransport::Http).is_ok());
+        let unclosed = "${".repeat(65_536);
+        assert_eq!(
+            substitute_url_placeholders(&unclosed, |_| "unexpected"),
+            unclosed
+        );
     }
 
     #[cfg(unix)]
@@ -2007,6 +2038,44 @@ mod tests {
         assert_eq!(value["amp.mcpServers"]["filesystem"]["command"], "npx");
         let state = read_sync_state(workspace, InstallScope::Project).unwrap();
         assert!(!state.managed[&amp_file_key(&settings)].contains_key("docs"));
+    }
+
+    #[test]
+    fn amp_ownership_survives_a_pre_amp_state_round_trip() {
+        // This is the complete state schema used by the pre-Amp binary.
+        #[derive(Serialize, Deserialize)]
+        struct LegacyState {
+            version: u32,
+            managed: BTreeMap<String, BTreeMap<String, String>>,
+        }
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let scope = InstallScope::Project;
+        let roots = McpClientRoots::for_test(workspace);
+        let sync =
+            || sync_mcps_with_roots(workspace, scope, &roots, SyncMcpOptions::default()).unwrap();
+        write_mcp_manifest(workspace, &sample_manifest(vec![McpClient::Amp])).unwrap();
+        assert!(sync().ok);
+        let state_path = state_file_path(workspace, scope);
+        let legacy: LegacyState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        write_mcp_manifest(workspace, &McpManifest::default()).unwrap();
+        let report = sync();
+        assert!(report.ok);
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|action| action.action == McpSyncActionKind::Pruned)
+        );
+        assert!(
+            read_sync_state(workspace, scope)
+                .unwrap()
+                .managed
+                .is_empty()
+        );
     }
 
     #[test]

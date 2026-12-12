@@ -166,7 +166,11 @@ pub(crate) fn substitute_url_placeholders<'a>(
             while end < bytes.len() && bytes[end] != b'}' {
                 end += 1;
             }
-            if end < bytes.len() && end > start {
+            if end == bytes.len() {
+                out.push_str(&raw[i..]);
+                break;
+            }
+            if end > start {
                 out.push_str(substitute(&raw[i..=end]));
                 i = end + 1;
                 continue;
