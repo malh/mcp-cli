@@ -861,9 +861,6 @@ pub fn sync_mcps_with_roots(
 
         let file_key = config_file_key(&config_path);
         let path_display = config_path.display().to_string();
-        let mut doc = ClientDocument::load(client, &config_path)?;
-        let mut dirty = false;
-
         let mut desired_for_client: BTreeMap<String, (JsonValue, String)> = BTreeMap::new();
         for (name, cfg) in &manifest.servers {
             let targets_for_server = if explicit_filter.is_some() {
@@ -897,6 +894,12 @@ pub fn sync_mcps_with_roots(
         }
 
         let old_managed = state.managed.get(&file_key).cloned().unwrap_or_default();
+        // A detected client with nothing to create or prune cannot block unrelated targets.
+        if desired_for_client.is_empty() && old_managed.is_empty() {
+            continue;
+        }
+        let mut doc = ClientDocument::load(client, &config_path)?;
+        let mut dirty = false;
         let managed_map = state.managed.entry(file_key.clone()).or_default();
 
         // 1. Prune servers we previously managed that are no longer desired for this client.
@@ -1601,6 +1604,39 @@ mod tests {
             assert_eq!(fs::read_to_string(&jsonc).unwrap(), original);
             assert!(!state_file_path(&workspace, scope).exists());
         }
+    }
+
+    #[test]
+    fn amp_jsonc_does_not_block_sync_when_no_servers_target_amp() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let settings = workspace.join(".amp/settings.jsonc");
+        xx::file::mkdirp(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, "{ /* user settings */ }\n").unwrap();
+        let mut manifest = sample_manifest(vec![]);
+        for server in manifest.servers.values_mut() {
+            server.targets = Some(vec![McpClient::Claude]);
+        }
+        write_mcp_manifest(workspace, &manifest).unwrap();
+        let sync = || {
+            sync_mcps_with_roots(
+                workspace,
+                InstallScope::Project,
+                &roots,
+                SyncMcpOptions::default(),
+            )
+        };
+        assert!(sync().unwrap().ok);
+        assert!(workspace.join(".mcp.json").is_file());
+        assert!(!settings.with_extension("json").exists());
+        manifest.servers.clear();
+        write_mcp_manifest(workspace, &manifest).unwrap();
+        let report = sync().unwrap();
+        assert!(report.ok);
+        assert!(report.actions.iter().any(|action| {
+            action.client == McpClient::Claude && action.action == McpSyncActionKind::Pruned
+        }));
     }
 
     #[test]
