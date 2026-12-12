@@ -61,6 +61,8 @@ struct McpSyncState {
     version: u32,
     #[serde(default)]
     managed: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    amp_file_identities: BTreeMap<String, String>,
 }
 
 fn default_state_version() -> u32 {
@@ -79,7 +81,7 @@ fn read_sync_state(workspace_dir: &Path, scope: InstallScope) -> Result<McpSyncS
     if !path.exists() {
         return Ok(McpSyncState {
             version: STATE_VERSION,
-            managed: BTreeMap::new(),
+            ..McpSyncState::default()
         });
     }
     let content = xx::file::read_to_string(&path)?;
@@ -721,7 +723,7 @@ fn toml_value_to_json(v: &TomlValue) -> JsonValue {
 enum ClientDocument {
     Json {
         value: JsonValue,
-        snapshot: Option<String>,
+        snapshot: Option<amp_settings::Snapshot>,
         project_amp: Option<ProjectAmpSettings>,
         global_amp: Option<PathBuf>,
     },
@@ -736,16 +738,24 @@ impl ClientDocument {
         let global_amp = (client == McpClient::Amp && scope == InstallScope::Global)
             .then(|| amp_settings::global_destination(path))
             .transpose()?;
-        let raw = if let Some(project) = &project_amp {
+        let snapshot = if let Some(project) = &project_amp {
             project.read()?
         } else if let Some(destination) = &global_amp {
             amp_settings::read_global(path, destination)?
-        } else if path.exists() {
-            Some(xx::file::read_to_string(path)?)
         } else {
             None
         };
-        let text = raw.as_deref().unwrap_or_default();
+        let raw;
+        let text = if client == McpClient::Amp {
+            snapshot
+                .as_ref()
+                .map_or("", |snapshot| snapshot.raw.as_str())
+        } else if path.exists() {
+            raw = xx::file::read_to_string(path)?;
+            &raw
+        } else {
+            ""
+        };
         if client == McpClient::Codex {
             let doc = text
                 .parse()
@@ -766,7 +776,6 @@ impl ClientDocument {
                 reason: "top-level JSON value must be an object".to_string(),
             });
         }
-        let snapshot = if client == McpClient::Amp { raw } else { None };
         Ok(Self::Json {
             value,
             snapshot,
@@ -786,6 +795,16 @@ impl ClientDocument {
                 ..
             } => amp_file_key(path),
             _ => config_file_key(path),
+        }
+    }
+
+    fn amp_identity(&self) -> Option<&str> {
+        match self {
+            Self::Json {
+                snapshot: Some(snapshot),
+                ..
+            } => Some(&snapshot.identity),
+            _ => None,
         }
     }
 
@@ -850,7 +869,7 @@ impl ClientDocument {
         }
     }
 
-    fn save(&self, client: McpClient, path: &Path) -> Result<()> {
+    fn save(&self, client: McpClient, path: &Path) -> Result<Option<String>> {
         let mut rendered = match self {
             Self::Json { value, .. } => serde_json::to_string_pretty(value)?,
             Self::Toml(doc) => doc.to_string(),
@@ -867,22 +886,18 @@ impl ClientDocument {
             && client == McpClient::Amp
         {
             if let Some(project) = project_amp {
-                return project.save(snapshot.as_deref(), &rendered);
+                return project.save(snapshot.as_ref(), &rendered).map(Some);
             }
             if let Some(destination) = global_amp {
-                return amp_settings::save_global(
-                    path,
-                    destination,
-                    snapshot.as_deref(),
-                    &rendered,
-                );
+                return amp_settings::save_global(path, destination, snapshot.as_ref(), &rendered)
+                    .map(Some);
             }
         }
         if let Some(parent) = path.parent() {
             xx::file::mkdirp(parent)?;
         }
         xx::file::write(path, rendered)?;
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -994,7 +1009,7 @@ pub fn sync_mcps_with_roots(
             Err(_) if desired_for_client.is_empty() && rejected.is_empty() => continue,
             Err(error) => return Err(error),
         };
-        let old_managed = state.managed.get(&file_key).cloned().unwrap_or_default();
+        let mut old_managed = state.managed.get(&file_key).cloned().unwrap_or_default();
         // A detected client with nothing to create or prune cannot block unrelated targets.
         if old_managed.is_empty() {
             if let Some((_, err)) = rejected.pop_first() {
@@ -1010,6 +1025,19 @@ pub fn sync_mcps_with_roots(
         }
         let mut dirty = false;
         let managed_map = state.managed.entry(file_key.clone()).or_default();
+        let stale_ownership = client == McpClient::Amp
+            && !old_managed.is_empty()
+            && !doc.amp_identity().is_some_and(|identity| {
+                state
+                    .amp_file_identities
+                    .get(&file_key)
+                    .is_some_and(|saved| saved == identity)
+            });
+        if stale_ownership {
+            warnings.push(format!("{path_display}: Amp settings file identity changed or was not recorded; previous entries will not be treated as managed"));
+            managed_map.clear();
+            old_managed.clear();
+        }
 
         // 1. Prune servers we previously managed that are no longer desired for this client.
         let previously_managed: Vec<(String, String)> = managed_map
@@ -1157,17 +1185,28 @@ pub fn sync_mcps_with_roots(
             }
         }
 
-        let ownership_changed = *managed_map != old_managed;
+        let ownership_changed = stale_ownership || *managed_map != old_managed;
         if managed_map.is_empty() {
             state.managed.remove(&file_key);
+            state.amp_file_identities.remove(&file_key);
         }
 
-        if dirty && !options.dry_run {
-            doc.save(client, &config_path)?;
-        }
-        // Record completed clients before another client can fail to load or save.
-        if ownership_changed && !options.dry_run {
-            write_sync_state(workspace_dir, scope, &state)?;
+        if !options.dry_run {
+            let published = if dirty {
+                doc.save(client, &config_path)?
+            } else {
+                None
+            };
+            let amp_replaced = published.is_some();
+            if let Some(identity) = published
+                && state.managed.contains_key(&file_key)
+            {
+                state.amp_file_identities.insert(file_key, identity);
+            }
+            // Record completed clients before another client can fail to load or save.
+            if ownership_changed || amp_replaced {
+                write_sync_state(workspace_dir, scope, &state)?;
+            }
         }
         if let Some((_, err)) = rejected.pop_first() {
             return Err(err);
@@ -1223,15 +1262,6 @@ pub(crate) fn inspect_client_targets(
             };
 
             let path_str = path.display().to_string();
-            let file_key = doc_res
-                .as_ref()
-                .map_or_else(|_| config_file_key(path), |doc| doc.file_key(path));
-            let managed_prev = state
-                .managed
-                .get(&file_key)
-                .and_then(|m| m.get(name))
-                .cloned();
-
             let doc = match doc_res {
                 Ok(d) => d,
                 Err(e) => {
@@ -1245,6 +1275,20 @@ pub(crate) fn inspect_client_targets(
                 }
             };
 
+            let file_key = doc.file_key(path);
+            let matching_file = client != McpClient::Amp
+                || doc.amp_identity().is_some_and(|identity| {
+                    state
+                        .amp_file_identities
+                        .get(&file_key)
+                        .is_some_and(|saved| saved == identity)
+                });
+            let managed_prev = state
+                .managed
+                .get(&file_key)
+                .filter(|_| matching_file)
+                .and_then(|managed| managed.get(name))
+                .cloned();
             let existing_hash = doc.get_entry_hash(client, name);
 
             if !cfg.enabled {
@@ -1963,6 +2007,66 @@ mod tests {
         assert_eq!(value["amp.mcpServers"]["filesystem"]["command"], "npx");
         let state = read_sync_state(workspace, InstallScope::Project).unwrap();
         assert!(!state.managed[&amp_file_key(&settings)].contains_key("docs"));
+    }
+
+    #[test]
+    fn amp_does_not_prune_byte_identical_replacement_settings() {
+        for scope in [InstallScope::Project, InstallScope::Global] {
+            let dir = TempDir::new().unwrap();
+            let workspace = dir.path();
+            let roots = McpClientRoots::for_test(workspace);
+            let path =
+                resolve_client_config_path(McpClient::Amp, scope, workspace, &roots).unwrap();
+            let sync = |options| sync_mcps_with_roots(workspace, scope, &roots, options).unwrap();
+            let manifest = sample_manifest(vec![McpClient::Amp]);
+            write_mcp_manifest(workspace, &manifest).unwrap();
+            assert!(sync(SyncMcpOptions::default()).ok);
+            let original = fs::read(&path).unwrap();
+            let replacement = path.with_extension("replacement");
+            fs::write(&replacement, &original).unwrap();
+            fs::rename(&replacement, &path).unwrap();
+
+            let report = sync(SyncMcpOptions {
+                dry_run: true,
+                ..Default::default()
+            });
+            assert!(!report.ok);
+            assert!(
+                report
+                    .actions
+                    .iter()
+                    .any(|action| action.action == McpSyncActionKind::Collision)
+            );
+            write_mcp_manifest(workspace, &McpManifest::default()).unwrap();
+            let report = sync(SyncMcpOptions::default());
+            assert!(report.ok);
+            assert!(
+                !report
+                    .actions
+                    .iter()
+                    .any(|action| action.action == McpSyncActionKind::Pruned)
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+
+            // Explicit adoption reestablishes ownership of this file instance.
+            write_mcp_manifest(workspace, &manifest).unwrap();
+            assert!(
+                sync(SyncMcpOptions {
+                    force: true,
+                    ..Default::default()
+                })
+                .ok
+            );
+            write_mcp_manifest(workspace, &McpManifest::default()).unwrap();
+            let report = sync(SyncMcpOptions::default());
+            assert!(report.ok);
+            assert!(
+                report
+                    .actions
+                    .iter()
+                    .any(|action| action.action == McpSyncActionKind::Pruned)
+            );
+        }
     }
 
     #[cfg(unix)]

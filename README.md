@@ -8,7 +8,7 @@ Define your stdio, HTTP, and SSE MCP servers once in `mcp-cli.toml` and idempote
 
 - **Single source of truth (`mcp-cli.toml`):** Declare `stdio`, `http`, and `sse` servers once for project or global scope (`-g` / `--global`).
 - **Multi-client sync:** Idempotently syncs managed entries into client configs while preserving unmanaged entries and detecting collisions or external drift:
-  - **Amp** (`.amp/settings.json` / `$XDG_CONFIG_HOME/amp/settings.json`, usually `~/.config/amp/settings.json`). Select `amp` explicitly in `targets` or with `--target amp`. Amp sync refuses `settings.jsonc`, stdio `cwd`, and literal values for likely credential keys; use references such as `${API_TOKEN}`. Avoid editing Amp settings while sync is running: writes are atomic but Amp and the CLI do not share a lock.
+  - **Amp** (`.amp/settings.json` / `$XDG_CONFIG_HOME/amp/settings.json`, usually `~/.config/amp/settings.json`). Select `amp` explicitly in `targets` or with `--target amp`. Amp sync refuses `settings.jsonc`, stdio `cwd`, and literal values for likely credential keys; use references such as `${API_TOKEN}`. Avoid editing Amp settings while sync is running: writes are atomic but Amp and the CLI do not share a lock. Replacing the settings file (including an editor’s atomic save) does not carry over ownership. To manage the replacement, review its entries and explicitly adopt desired ones with `sync --target amp --force`. On filesystems without creation timestamps, in-place edits can also invalidate ownership.
   - **Antigravity** (`.agents/mcp_config.json` / `~/.gemini/config/mcp_config.json`)
   - **Claude Code** (`.mcp.json` / `~/.claude.json`)
   - **Cursor** (`.cursor/mcp.json` / `~/.cursor/mcp.json`)

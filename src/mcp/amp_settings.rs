@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, Metadata, OpenOptions};
+use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use cap_tempfile::TempFile;
 
 use crate::error::{McpError, Result};
@@ -11,6 +11,44 @@ use crate::error::{McpError, Result};
 const DIRECTORY: &str = ".amp";
 const JSON: &str = "settings.json";
 const JSONC: &str = "settings.jsonc";
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Snapshot {
+    pub(super) raw: String,
+    pub(super) identity: String,
+}
+
+fn file_identity(file: &File, path: &Path) -> Result<String> {
+    let io = |err| McpError::io(path.display().to_string(), err);
+    let meta = file.metadata().map_err(io)?;
+    // Birth time distinguishes recycled inode numbers without invalidating normal in-place edits.
+    let generation = match meta.created() {
+        Ok(created) => {
+            let nanos = match created.into_std().duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => duration.as_nanos() as i128,
+                Err(error) => -(error.duration().as_nanos() as i128),
+            };
+            format!("birth:{nanos}")
+        }
+        #[cfg(unix)]
+        Err(_) => {
+            use cap_std::fs::MetadataExt as _;
+            // On filesystems without birth time, conservatively invalidate ownership on edits.
+            format!("change:{}:{}", meta.ctime(), meta.ctime_nsec())
+        }
+        #[cfg(not(unix))]
+        Err(error) => return Err(io(error)),
+    };
+    Ok(format!("{}:{}:{generation}", meta.dev(), meta.ino()))
+}
+
+fn read_file(mut file: File, path: &Path) -> Result<Snapshot> {
+    let identity = file_identity(&file, path)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|err| McpError::io(path.display().to_string(), err))?;
+    Ok(Snapshot { raw, identity })
+}
 
 /// Keep both the workspace and the loaded .amp directory open. Publishing uses
 /// only names relative to that directory handle, never the ambient path.
@@ -45,14 +83,14 @@ impl ProjectAmpSettings {
         present(workspace.open_dir_nofollow(DIRECTORY), &directory_path)
     }
 
-    pub(super) fn read(&self) -> Result<Option<String>> {
+    pub(super) fn read(&self) -> Result<Option<Snapshot>> {
         match &self.directory {
             Some(directory) => self.read_in(directory),
             None => Ok(None),
         }
     }
 
-    fn read_in(&self, directory: &Dir) -> Result<Option<String>> {
+    fn read_in(&self, directory: &Dir) -> Result<Option<Snapshot>> {
         let json = present(directory.symlink_metadata(JSON), &self.path)?;
         if json.as_ref().is_some_and(Metadata::is_symlink) {
             return Err(McpError::AmpProjectSymlink {
@@ -72,15 +110,12 @@ impl ProjectAmpSettings {
         }
         let mut opts = OpenOptions::new();
         opts.read(true).follow(FollowSymlinks::No);
-        let Some(mut file) = present(directory.open_with(JSON, &opts), &self.path)? else {
-            return Ok(None);
-        };
-        let mut raw = String::new();
-        file.read_to_string(&mut raw).map_err(|err| self.io(err))?;
-        Ok(Some(raw))
+        present(directory.open_with(JSON, &opts), &self.path)?
+            .map(|file| read_file(file, &self.path))
+            .transpose()
     }
 
-    pub(super) fn save(&self, snapshot: Option<&str>, rendered: &str) -> Result<()> {
+    pub(super) fn save(&self, snapshot: Option<&Snapshot>, rendered: &str) -> Result<String> {
         let created;
         let directory = if let Some(directory) = &self.directory {
             directory
@@ -98,14 +133,15 @@ impl ProjectAmpSettings {
         };
 
         let temp = stage(directory, &self.path, rendered)?;
-        if self.read_in(directory)?.as_deref() != snapshot {
+        if self.read_in(directory)?.as_ref() != snapshot {
             return Err(self.changed());
         }
         // Detect a directory exchange where possible. Even if the name changes after this
         // comparison, the rename below still refers to the original directory handle.
         self.verify_directory(directory)?;
-        temp.replace(JSON).map_err(|err| self.io(err))?;
-        self.verify_directory(directory)
+        let identity = publish(temp, Path::new(JSON), &self.path)?;
+        self.verify_directory(directory)?;
+        Ok(identity)
     }
 
     fn verify_directory(&self, directory: &Dir) -> Result<()> {
@@ -156,7 +192,7 @@ fn canonicalize_allow_missing(path: &Path, links: &mut u32) -> Result<PathBuf> {
     Ok(candidate)
 }
 
-pub(super) fn read_global(path: &Path, destination: &Path) -> Result<Option<String>> {
+pub(super) fn read_global(path: &Path, destination: &Path) -> Result<Option<Snapshot>> {
     let jsonc = path.with_extension("jsonc");
     if present(jsonc.symlink_metadata(), &jsonc)?.is_some() {
         return Err(if present(path.symlink_metadata(), path)?.is_some() {
@@ -168,15 +204,17 @@ pub(super) fn read_global(path: &Path, destination: &Path) -> Result<Option<Stri
             McpError::AmpJsoncSettings { path: jsonc }
         });
     }
-    present(std::fs::read_to_string(destination), destination)
+    present(std::fs::File::open(destination), destination)?
+        .map(|file| read_file(File::from_std(file), destination))
+        .transpose()
 }
 
 pub(super) fn save_global(
     path: &Path,
     destination: &Path,
-    snapshot: Option<&str>,
+    snapshot: Option<&Snapshot>,
     rendered: &str,
-) -> Result<()> {
+) -> Result<String> {
     let io = |err| McpError::io(path.display().to_string(), err);
     let Some((parent, name)) = destination.parent().zip(destination.file_name()) else {
         return Err(io(io::Error::new(
@@ -188,7 +226,7 @@ pub(super) fn save_global(
     let directory = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io)?;
     let temp = stage(&directory, path, rendered)?;
     if global_destination(path)? != destination
-        || read_global(path, destination)?.as_deref() != snapshot
+        || read_global(path, destination)?.as_ref() != snapshot
     {
         return Err(McpError::AmpSettingsChanged {
             path: path.to_path_buf(),
@@ -204,8 +242,17 @@ pub(super) fn save_global(
         verify_directory_identity(path, &directory, &current)
     };
     verify()?;
+    let identity = publish(temp, Path::new(name), path)?;
+    verify()?;
+    Ok(identity)
+}
+
+fn publish(temp: TempFile<'_>, name: &Path, path: &Path) -> Result<String> {
+    let io = |err| McpError::io(path.display().to_string(), err);
+    // Read identity from the file we published, not whatever is at the pathname afterward.
+    let file = temp.as_file().try_clone().map_err(io)?;
     temp.replace(name).map_err(io)?;
-    verify()
+    file_identity(&file, path)
 }
 
 fn verify_directory_identity(path: &Path, original: &Dir, current: &Dir) -> Result<()> {
@@ -259,7 +306,12 @@ mod tests {
         let mut old = fs::File::open(&path).unwrap();
         let new_settings = "{\"amp.showCosts\":false}\n";
         let destination = global_destination(&path).unwrap();
-        save_global(&path, &destination, Some("{}\n"), new_settings).unwrap();
+        let snapshot = read_global(&path, &destination).unwrap();
+        let published = save_global(&path, &destination, snapshot.as_ref(), new_settings).unwrap();
+        assert_eq!(
+            read_global(&path, &destination).unwrap().unwrap().identity,
+            published
+        );
         assert!(path.is_symlink());
         assert_eq!(fs::read_to_string(&dest).unwrap(), new_settings);
         let mut old_text = String::new();
@@ -267,7 +319,7 @@ mod tests {
         assert_eq!(old_text, "{}\n");
 
         assert!(matches!(
-            save_global(&path, &destination, Some("{}\n"), "not published"),
+            save_global(&path, &destination, snapshot.as_ref(), "not published"),
             Err(McpError::AmpSettingsChanged { .. })
         ));
         assert_eq!(fs::read_to_string(dest).unwrap(), new_settings);
