@@ -26,7 +26,7 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEY_TOKENS.iter().any(|tok| upper.contains(tok))
         || upper
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| part == "PAT")
+            .any(|part| part != "PATH" && part.contains("PAT"))
 }
 
 /// Whether a sensitive Amp value is empty or supplied by a single reference.
@@ -297,6 +297,21 @@ mod tests {
             convert_env_refs_to_opencode("Bearer ${DOCS_TOKEN}"),
             "Bearer {env:DOCS_TOKEN}"
         );
+    }
+
+    #[test]
+    fn masks_pat_credentials_without_mistaking_path_keys_for_tokens() {
+        for key in ["GITHUBPAT", "AzureDevPAT", "GITHUB_PAT", "AzureDevPATValue"] {
+            let (value, warning) = redact_value(key, "literal", false);
+            assert_eq!(value, MASK);
+            assert!(warning);
+        }
+        for key in ["PATH", "NODE_PATH"] {
+            assert_eq!(
+                redact_value(key, "/usr/bin", false),
+                ("/usr/bin".into(), false)
+            );
+        }
     }
 
     #[test]
