@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Git tag to build and release (e.g. v0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -13,6 +19,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BIN_NAME: mcp-cli
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -32,6 +39,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -44,7 +53,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
+          tag="${RELEASE_TAG}"
           stage="${BIN_NAME}-${tag}-${{ matrix.target }}"
           mkdir -p "dist/${stage}/completions"
           cp "target/${{ matrix.target }}/serious/${BIN_NAME}" "dist/${stage}/"
@@ -63,6 +72,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -73,6 +84,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: |
             artifacts/*.tar.gz
@@ -80,6 +92,7 @@ jobs:
       - name: Generate and sign Packslip manifest
         uses: jdx/packslip@v1
         with:
+          tag: ${{ env.RELEASE_TAG }}
           artifacts: artifacts/*.tar.gz
           bin: ${{ env.BIN_NAME }}
           resources: |
@@ -118,7 +131,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
+          tag="${RELEASE_TAG}"
           version="${tag#v}"
           repo="${GITHUB_REPOSITORY}"
           sha_mac_arm=$(sha256sum "artifacts/${BIN_NAME}-${tag}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')
@@ -173,5 +186,32 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "Formula/${BIN_NAME}.rb"
-          git diff --cached --quiet || git commit -m "chore(${BIN_NAME}): update formula to ${GITHUB_REF_NAME}"
+          git diff --cached --quiet || git commit -m "chore(${BIN_NAME}): update formula to ${RELEASE_TAG}"
           git push
+
+  crates:
+    name: Publish to crates.io
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check crates.io token
+        id: check
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.check.outputs.enabled == 'true'
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.enabled == 'true'
+      - name: Publish crate
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked

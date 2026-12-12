@@ -1,0 +1,10 @@
+[workspace]
+# Keep git tags as vX.Y.Z (matching v0.1.0 and release.yml)
+git_tag_name = "v{{ version }}"
+# release.yml creates the GitHub Release (tarballs, SHA256SUMS, Packslip, Homebrew, crates.io)
+git_release_enable = false
+# release.yml publishes to crates.io when CARGO_REGISTRY_TOKEN is configured
+publish = false
+# Avoid blocking CLI releases on internal library API changes
+semver_check = false
+pr_labels = ["release"]
