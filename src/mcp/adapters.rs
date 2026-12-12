@@ -11,7 +11,7 @@ use crate::env;
 use crate::error::{McpError, Result};
 use crate::mcp::config::{dedup_clients, read_mcp_manifest, validate_mcp_server};
 use crate::mcp::path_to_slash_string;
-use crate::mcp::redact::convert_env_refs_to_opencode;
+use crate::mcp::redact::{convert_env_refs_to_opencode, is_amp_credential_ref, is_sensitive_key};
 use crate::mcp::types::{
     InstallScope, MCP_STATE_FILE, McpClient, McpManifest, McpServerConfig, McpSyncAction,
     McpSyncActionKind, McpSyncReport, McpTargetStatus, McpTargetSyncState, McpTransport,
@@ -222,7 +222,11 @@ pub(crate) fn effective_default_targets(
     {
         return dedup_clients(&m.targets);
     }
+    // A pre-existing Amp settings file is not permission to sync inherited servers into it.
     detect_present_clients(scope, workspace_dir, roots)
+        .into_iter()
+        .filter(|&client| client != McpClient::Amp)
+        .collect()
 }
 
 fn server_targets(cfg: &McpServerConfig, defaults: &[McpClient]) -> Vec<McpClient> {
@@ -252,6 +256,25 @@ fn json_section_key(client: McpClient) -> &'static str {
         McpClient::Codex => "mcp_servers",
         McpClient::Amp => "amp.mcpServers",
     }
+}
+
+fn check_amp_server(name: &str, cfg: &McpServerConfig, transport: McpTransport) -> Result<()> {
+    let is_header = transport != McpTransport::Stdio;
+    if !is_header && cfg.cwd.is_some() {
+        return Err(McpError::AmpUnsupportedCwd {
+            server: name.into(),
+        });
+    }
+    let values = if is_header { &cfg.headers } else { &cfg.env };
+    for (key, value) in values {
+        if is_sensitive_key(key) && !is_amp_credential_ref(value, is_header) {
+            return Err(McpError::AmpLiteralCredential {
+                server: name.into(),
+                key: key.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn render_json_entry(
@@ -671,55 +694,61 @@ fn toml_value_to_json(v: &TomlValue) -> JsonValue {
     }
 }
 
+fn read_amp_settings(path: &Path) -> Result<Option<String>> {
+    check_amp_settings_path(path)?;
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(McpError::io(path.display().to_string(), err)),
+    }
+}
+
 enum ClientDocument {
-    Json(JsonValue),
+    Json {
+        value: JsonValue,
+        snapshot: Option<String>,
+    },
     Toml(DocumentMut),
 }
 
 impl ClientDocument {
     fn load(client: McpClient, path: &Path) -> Result<Self> {
-        if client == McpClient::Amp {
-            check_amp_settings_path(path)?;
+        let raw = if client == McpClient::Amp {
+            read_amp_settings(path)?
+        } else if path.exists() {
+            Some(xx::file::read_to_string(path)?)
+        } else {
+            None
+        };
+        let text = raw.as_deref().unwrap_or_default();
+        if client == McpClient::Codex {
+            let doc = text
+                .parse()
+                .map_err(|e| McpError::toml_edit(path, text, e))?;
+            return Ok(Self::Toml(doc));
         }
-        if !path.exists() {
-            return Ok(match client {
-                McpClient::Codex => Self::Toml(DocumentMut::new()),
-                _ => Self::Json(JsonValue::Object(JsonMap::new())),
+        let value: JsonValue = if text.trim().is_empty() {
+            JsonValue::Object(JsonMap::new())
+        } else {
+            serde_json::from_str(text).map_err(|e| McpError::McpClientJson {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            })?
+        };
+        if !value.is_object() {
+            return Err(McpError::McpClientJson {
+                path: path.to_path_buf(),
+                reason: "top-level JSON value must be an object".to_string(),
             });
         }
-        let raw = xx::file::read_to_string(path)?;
-        match client {
-            McpClient::Codex => {
-                let doc: DocumentMut = raw
-                    .parse()
-                    .map_err(|e| McpError::toml_edit(path, &raw, e))?;
-                Ok(Self::Toml(doc))
-            }
-            _ => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Ok(Self::Json(JsonValue::Object(JsonMap::new())));
-                }
-                let val: JsonValue =
-                    serde_json::from_str(trimmed).map_err(|e| McpError::McpClientJson {
-                        path: path.to_path_buf(),
-                        reason: e.to_string(),
-                    })?;
-                if !val.is_object() {
-                    return Err(McpError::McpClientJson {
-                        path: path.to_path_buf(),
-                        reason: "top-level JSON value must be an object".to_string(),
-                    });
-                }
-                Ok(Self::Json(val))
-            }
-        }
+        let snapshot = if client == McpClient::Amp { raw } else { None };
+        Ok(Self::Json { value, snapshot })
     }
 
     fn get_entry_hash(&self, client: McpClient, server: &str) -> Option<String> {
         let sec = json_section_key(client);
         match self {
-            Self::Json(val) => val
+            Self::Json { value, .. } => value
                 .as_object()
                 .and_then(|o| o.get(sec))
                 .and_then(JsonValue::as_object)
@@ -736,11 +765,8 @@ impl ClientDocument {
     fn set_entry(&mut self, client: McpClient, server: &str, entry: JsonValue) {
         let sec = json_section_key(client);
         match self {
-            Self::Json(val) => {
-                if !val.is_object() {
-                    *val = JsonValue::Object(JsonMap::new());
-                }
-                if let Some(root) = val.as_object_mut() {
+            Self::Json { value, .. } => {
+                if let Some(root) = value.as_object_mut() {
                     let section = root
                         .entry(sec.to_string())
                         .or_insert_with(|| JsonValue::Object(JsonMap::new()));
@@ -768,7 +794,7 @@ impl ClientDocument {
     fn remove_entry(&mut self, client: McpClient, server: &str) -> bool {
         let sec = json_section_key(client);
         match self {
-            Self::Json(val) => val
+            Self::Json { value, .. } => value
                 .as_object_mut()
                 .and_then(|root| root.get_mut(sec))
                 .and_then(JsonValue::as_object_mut)
@@ -780,16 +806,24 @@ impl ClientDocument {
         }
     }
 
-    fn save(&self, path: &Path) -> Result<()> {
+    fn save(&self, client: McpClient, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             xx::file::mkdirp(parent)?;
         }
         let mut rendered = match self {
-            Self::Json(val) => serde_json::to_string_pretty(val)?,
+            Self::Json { value, .. } => serde_json::to_string_pretty(value)?,
             Self::Toml(doc) => doc.to_string(),
         };
         if !rendered.ends_with('\n') {
             rendered.push('\n');
+        }
+        if client == McpClient::Amp
+            && let Self::Json { snapshot, .. } = self
+            && read_amp_settings(path)? != *snapshot
+        {
+            return Err(McpError::AmpSettingsChanged {
+                path: path.to_path_buf(),
+            });
         }
         xx::file::write(path, rendered)?;
         Ok(())
@@ -875,6 +909,9 @@ pub fn sync_mcps_with_roots(
                 continue;
             }
             let transport = validate_mcp_server(name, cfg)?;
+            if client == McpClient::Amp {
+                check_amp_server(name, cfg, transport)?;
+            }
             let Some(rendered) = render_json_entry(client, cfg, transport) else {
                 actions.push(McpSyncAction {
                     client,
@@ -1047,10 +1084,7 @@ pub fn sync_mcps_with_roots(
         }
 
         if dirty && !options.dry_run {
-            if client == McpClient::Amp {
-                check_amp_settings_path(&config_path)?;
-            }
-            doc.save(&config_path)?;
+            doc.save(client, &config_path)?;
         }
         // Record completed clients before another client can fail to load or save.
         if ownership_changed && !options.dry_run {
@@ -1148,6 +1182,17 @@ pub(crate) fn inspect_client_targets(
                 continue;
             }
 
+            if client == McpClient::Amp
+                && let Err(err) = check_amp_server(name, cfg, transport)
+            {
+                statuses.push(McpTargetStatus {
+                    client,
+                    path: path_str,
+                    state: McpTargetSyncState::Drifted,
+                    detail: Some(err.to_string()),
+                });
+                continue;
+            }
             let Some(rendered) = render_json_entry(client, cfg, transport) else {
                 statuses.push(McpTargetStatus {
                     client,
@@ -1614,7 +1659,7 @@ mod tests {
         let settings = workspace.join(".amp/settings.jsonc");
         xx::file::mkdirp(settings.parent().unwrap()).unwrap();
         fs::write(&settings, "{ /* user settings */ }\n").unwrap();
-        let mut manifest = sample_manifest(vec![]);
+        let mut manifest = sample_manifest(vec![McpClient::Amp]);
         for server in manifest.servers.values_mut() {
             server.targets = Some(vec![McpClient::Claude]);
         }
@@ -1637,6 +1682,79 @@ mod tests {
         assert!(report.actions.iter().any(|action| {
             action.client == McpClient::Claude && action.action == McpSyncActionKind::Pruned
         }));
+    }
+
+    #[test]
+    fn detected_amp_settings_do_not_opt_in_inherited_servers() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let settings = workspace.join(".amp/settings.json");
+        xx::file::mkdirp(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, "{}\n").unwrap();
+        write_mcp_manifest(workspace, &sample_manifest(vec![])).unwrap();
+        let report = sync_mcps_with_roots(
+            workspace,
+            InstallScope::Project,
+            &roots,
+            SyncMcpOptions::default(),
+        )
+        .unwrap();
+        assert!(!report.targets.contains(&McpClient::Amp));
+        assert_eq!(fs::read_to_string(&settings).unwrap(), "{}\n");
+    }
+
+    #[test]
+    fn amp_rejects_cwd_and_literal_credentials_before_writing_settings() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let mut manifest = sample_manifest(vec![McpClient::Amp]);
+        let sync = |manifest: &McpManifest| {
+            write_mcp_manifest(workspace, manifest).unwrap();
+            sync_mcps_with_roots(
+                workspace,
+                InstallScope::Project,
+                &roots,
+                SyncMcpOptions::default(),
+            )
+        };
+        let stdio = manifest.servers.get_mut("filesystem").unwrap();
+        stdio.cwd = Some("/tmp/work".into());
+        assert!(matches!(
+            sync(&manifest),
+            Err(McpError::AmpUnsupportedCwd { .. })
+        ));
+        let stdio = manifest.servers.get_mut("filesystem").unwrap();
+        stdio.cwd = None;
+        stdio.env.insert("FS_TOKEN".into(), "literal".into());
+        assert!(
+            matches!(sync(&manifest), Err(McpError::AmpLiteralCredential { key, .. }) if key == "FS_TOKEN")
+        );
+        manifest.servers.remove("filesystem");
+        manifest.servers.get_mut("docs").unwrap().headers.insert(
+            "Authorization".into(),
+            "Bearer ${DOCS_TOKEN}:literal".into(),
+        );
+        assert!(
+            matches!(sync(&manifest), Err(McpError::AmpLiteralCredential { key, .. }) if key == "Authorization")
+        );
+        assert!(!workspace.join(".amp/settings.json").exists());
+    }
+
+    #[test]
+    fn amp_refuses_to_overwrite_settings_that_changed_after_loading() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{}\n").unwrap();
+        let doc = ClientDocument::load(McpClient::Amp, &path).unwrap();
+        let newer = "{\"amp.showCosts\":false}\n";
+        fs::write(&path, newer).unwrap();
+        assert!(matches!(
+            doc.save(McpClient::Amp, &path),
+            Err(McpError::AmpSettingsChanged { .. })
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), newer);
     }
 
     #[test]
@@ -1712,7 +1830,12 @@ mod tests {
         );
 
         let mut manifest = sample_manifest(vec![McpClient::Amp]);
-        manifest.servers.get_mut("filesystem").unwrap().cwd = Some("/tmp/work".to_string());
+        manifest
+            .servers
+            .get_mut("filesystem")
+            .unwrap()
+            .env
+            .insert("PATH".into(), "/usr/bin".into());
         manifest.servers.insert(
             "linear".to_string(),
             McpServerConfig {

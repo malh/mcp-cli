@@ -16,7 +16,6 @@ const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "COOKIE",
     "PRIVATE",
     "BEARER",
-    "PAT",
     "APIKEY",
     "SESSION",
 ];
@@ -25,6 +24,25 @@ const SENSITIVE_KEY_TOKENS: &[&str] = &[
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     SENSITIVE_KEY_TOKENS.iter().any(|tok| upper.contains(tok))
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == "PAT")
+}
+
+/// Whether a sensitive Amp value is empty or supplied by a single reference.
+pub(crate) fn is_amp_credential_ref(value: &str, is_header: bool) -> bool {
+    let value = value.trim();
+    let reference = if is_header {
+        split_auth_scheme(value).map_or(value, |(_, reference)| reference)
+    } else {
+        value
+    };
+    value.is_empty()
+        || (is_header && reference == "${amp:id-token}")
+        || reference
+            .strip_prefix("${")
+            .and_then(|var| var.strip_suffix('}'))
+            .is_some_and(is_valid_env_ident)
 }
 
 /// Extracts all valid `${VAR}` environment variable names referenced inside `value`.

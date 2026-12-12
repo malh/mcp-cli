@@ -136,6 +136,27 @@ pub enum McpError {
     )]
     AmbiguousAmpSettings { json: PathBuf, jsonc: PathBuf },
 
+    #[error("Cannot sync `{server}` to Amp: Amp does not support stdio `cwd`")]
+    #[diagnostic(
+        code(mcp::sync::amp_cwd),
+        help("Remove `cwd` or route this server to a client that supports it")
+    )]
+    AmpUnsupportedCwd { server: String },
+
+    #[error("Cannot sync `{server}` to Amp: `{key}` must not contain a literal credential")]
+    #[diagnostic(
+        code(mcp::sync::amp_literal_credential),
+        help("Use a ${{VAR}} reference for the credential")
+    )]
+    AmpLiteralCredential { server: String, key: String },
+
+    #[error("Amp settings changed while syncing: {}", path.display())]
+    #[diagnostic(
+        code(mcp::sync::amp_settings_changed),
+        help("Retry sync after saving your Amp settings")
+    )]
+    AmpSettingsChanged { path: PathBuf },
+
     #[error(transparent)]
     #[diagnostic(code(mcp::io))]
     Xx(#[from] xx::XXError),
