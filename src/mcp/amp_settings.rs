@@ -97,21 +97,18 @@ impl ProjectAmpSettings {
             &created
         };
 
-        let mut temp = TempFile::new(directory).map_err(|err| self.io(err))?;
-        #[cfg(unix)]
-        {
-            use cap_std::fs::{Permissions, PermissionsExt};
-            temp.as_file()
-                .set_permissions(Permissions::from_mode(0o600))
-                .map_err(|err| self.io(err))?;
-        }
-        temp.write_all(rendered.as_bytes())
-            .map_err(|err| self.io(err))?;
+        let temp = stage(directory, &self.path, rendered)?;
         if self.read_in(directory)?.as_deref() != snapshot {
             return Err(self.changed());
         }
         // Detect a directory exchange where possible. Even if the name changes after this
         // comparison, the rename below still refers to the original directory handle.
+        self.verify_directory(directory)?;
+        temp.replace(JSON).map_err(|err| self.io(err))?;
+        self.verify_directory(directory)
+    }
+
+    fn verify_directory(&self, directory: &Dir) -> Result<()> {
         let current =
             Self::open_directory(&self.workspace, &self.path)?.ok_or_else(|| self.changed())?;
         let original = directory.dir_metadata().map_err(|err| self.io(err))?;
@@ -119,7 +116,7 @@ impl ProjectAmpSettings {
         if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
             return Err(self.changed());
         }
-        temp.replace(JSON).map_err(|err| self.io(err))
+        Ok(())
     }
 
     fn changed(&self) -> McpError {
@@ -133,10 +130,96 @@ impl ProjectAmpSettings {
     }
 }
 
+pub(super) fn read_global(path: &Path) -> Result<Option<String>> {
+    let jsonc = path.with_extension("jsonc");
+    if present(jsonc.symlink_metadata(), &jsonc)?.is_some() {
+        return Err(if present(path.symlink_metadata(), path)?.is_some() {
+            McpError::AmbiguousAmpSettings {
+                json: path.to_path_buf(),
+                jsonc,
+            }
+        } else {
+            McpError::AmpJsoncSettings { path: jsonc }
+        });
+    }
+    present(std::fs::read_to_string(path), path)
+}
+
+pub(super) fn save_global(path: &Path, snapshot: Option<&str>, rendered: &str) -> Result<()> {
+    let io = |err| McpError::io(path.display().to_string(), err);
+    // User-scope settings may intentionally be linked to a dotfiles directory.
+    let destination = if path.is_symlink() {
+        path.canonicalize().map_err(io)?
+    } else {
+        path.to_path_buf()
+    };
+    let Some((parent, name)) = destination.parent().zip(destination.file_name()) else {
+        return Err(io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an Amp settings file",
+        )));
+    };
+    xx::file::mkdirp(parent)?;
+    let directory = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io)?;
+    let temp = stage(&directory, path, rendered)?;
+    if read_global(path)?.as_deref() != snapshot {
+        return Err(McpError::AmpSettingsChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    temp.replace(name).map_err(io)
+}
+
+fn stage<'a>(directory: &'a Dir, path: &Path, rendered: &str) -> Result<TempFile<'a>> {
+    let io = |err| McpError::io(path.display().to_string(), err);
+    let mut temp = TempFile::new(directory).map_err(io)?;
+    #[cfg(unix)]
+    {
+        use cap_std::fs::{Permissions, PermissionsExt};
+        temp.as_file()
+            .set_permissions(Permissions::from_mode(0o600))
+            .map_err(io)?;
+    }
+    temp.write_all(rendered.as_bytes()).map_err(io)?;
+    Ok(temp)
+}
+
 fn present<T>(result: io::Result<T>, path: &Path) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(McpError::io(path.display().to_string(), err)),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn global_publish_replaces_the_target_without_truncating_existing_readers_or_unlinking_settings()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dotfiles.json");
+        let path = dir.path().join(JSON);
+        fs::write(&dest, "{}\n").unwrap();
+        std::os::unix::fs::symlink(&dest, &path).unwrap();
+        let mut old = fs::File::open(&path).unwrap();
+        let new_settings = "{\"amp.showCosts\":false}\n";
+        save_global(&path, Some("{}\n"), new_settings).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), new_settings);
+        let mut old_text = String::new();
+        old.read_to_string(&mut old_text).unwrap();
+        assert_eq!(old_text, "{}\n");
+
+        assert!(matches!(
+            save_global(&path, Some("{}\n"), "not published"),
+            Err(McpError::AmpSettingsChanged { .. })
+        ));
+        assert_eq!(fs::read_to_string(dest).unwrap(), new_settings);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

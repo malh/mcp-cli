@@ -9,7 +9,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue, value};
 
 use crate::env;
 use crate::error::{McpError, Result};
-use crate::mcp::amp_settings::ProjectAmpSettings;
+use crate::mcp::amp_settings::{self, ProjectAmpSettings};
 use crate::mcp::config::{
     dedup_clients, read_mcp_manifest, substitute_url_placeholders, validate_mcp_server,
 };
@@ -138,29 +138,6 @@ pub fn resolve_client_config_path(
             Some(roots.xdg_config_home.join("amp/settings.json"))
         }
     }
-}
-
-fn check_global_amp_settings_path(json: &Path) -> Result<()> {
-    fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
-        match path.symlink_metadata() {
-            Ok(meta) => Ok(Some(meta)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(McpError::io(path.display().to_string(), err)),
-        }
-    }
-
-    let jsonc = json.with_extension("jsonc");
-    if metadata(&jsonc)?.is_some() {
-        return Err(if metadata(json)?.is_some() {
-            McpError::AmbiguousAmpSettings {
-                json: json.to_path_buf(),
-                jsonc,
-            }
-        } else {
-            McpError::AmpJsoncSettings { path: jsonc }
-        });
-    }
-    Ok(())
 }
 
 /// Auto-detects coding-agent clients that already have a config file or directory in `scope`.
@@ -725,15 +702,6 @@ fn toml_value_to_json(v: &TomlValue) -> JsonValue {
     }
 }
 
-fn read_global_amp_settings(path: &Path) -> Result<Option<String>> {
-    check_global_amp_settings_path(path)?;
-    match std::fs::read_to_string(path) {
-        Ok(raw) => Ok(Some(raw)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(McpError::io(path.display().to_string(), err)),
-    }
-}
-
 enum ClientDocument {
     Json {
         value: JsonValue,
@@ -751,7 +719,7 @@ impl ClientDocument {
         let raw = if let Some(project) = &project_amp {
             project.read()?
         } else if client == McpClient::Amp {
-            read_global_amp_settings(path)?
+            amp_settings::read_global(path)?
         } else if path.exists() {
             Some(xx::file::read_to_string(path)?)
         } else {
@@ -865,11 +833,7 @@ impl ClientDocument {
             if let Some(project) = project_amp {
                 return project.save(snapshot.as_deref(), &rendered);
             }
-            if read_global_amp_settings(path)? != *snapshot {
-                return Err(McpError::AmpSettingsChanged {
-                    path: path.to_path_buf(),
-                });
-            }
+            return amp_settings::save_global(path, snapshot.as_deref(), &rendered);
         }
         if let Some(parent) = path.parent() {
             xx::file::mkdirp(parent)?;
