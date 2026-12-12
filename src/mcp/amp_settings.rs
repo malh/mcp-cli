@@ -130,7 +130,43 @@ impl ProjectAmpSettings {
     }
 }
 
-pub(super) fn read_global(path: &Path) -> Result<Option<String>> {
+pub(super) fn global_destination(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        let Some(meta) = present(current.symlink_metadata(), &current)? else {
+            // A dangling link still identifies a file we may initialize.
+            return canonicalize_allow_missing(&current);
+        };
+        if !meta.is_symlink() {
+            return current
+                .canonicalize()
+                .map_err(|err| McpError::io(current.display().to_string(), err));
+        }
+        let target = current
+            .read_link()
+            .map_err(|err| McpError::io(current.display().to_string(), err))?;
+        current.set_file_name(target);
+    }
+    Err(McpError::io(
+        path.display().to_string(),
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many Amp settings symlinks",
+        ),
+    ))
+}
+
+fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf> {
+    if let Some(canonical) = present(path.canonicalize(), path)? {
+        return Ok(canonical);
+    }
+    match path.parent().zip(path.file_name()) {
+        Some((parent, name)) => Ok(canonicalize_allow_missing(parent)?.join(name)),
+        None => Ok(path.to_path_buf()),
+    }
+}
+
+pub(super) fn read_global(path: &Path, destination: &Path) -> Result<Option<String>> {
     let jsonc = path.with_extension("jsonc");
     if present(jsonc.symlink_metadata(), &jsonc)?.is_some() {
         return Err(if present(path.symlink_metadata(), path)?.is_some() {
@@ -142,17 +178,16 @@ pub(super) fn read_global(path: &Path) -> Result<Option<String>> {
             McpError::AmpJsoncSettings { path: jsonc }
         });
     }
-    present(std::fs::read_to_string(path), path)
+    present(std::fs::read_to_string(destination), destination)
 }
 
-pub(super) fn save_global(path: &Path, snapshot: Option<&str>, rendered: &str) -> Result<()> {
+pub(super) fn save_global(
+    path: &Path,
+    destination: &Path,
+    snapshot: Option<&str>,
+    rendered: &str,
+) -> Result<()> {
     let io = |err| McpError::io(path.display().to_string(), err);
-    // User-scope settings may intentionally be linked to a dotfiles directory.
-    let destination = if path.is_symlink() {
-        path.canonicalize().map_err(io)?
-    } else {
-        path.to_path_buf()
-    };
     let Some((parent, name)) = destination.parent().zip(destination.file_name()) else {
         return Err(io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -162,7 +197,9 @@ pub(super) fn save_global(path: &Path, snapshot: Option<&str>, rendered: &str) -
     xx::file::mkdirp(parent)?;
     let directory = Dir::open_ambient_dir(parent, ambient_authority()).map_err(io)?;
     let temp = stage(&directory, path, rendered)?;
-    if read_global(path)?.as_deref() != snapshot {
+    if global_destination(path)? != destination
+        || read_global(path, destination)?.as_deref() != snapshot
+    {
         return Err(McpError::AmpSettingsChanged {
             path: path.to_path_buf(),
         });
@@ -208,7 +245,8 @@ mod tests {
         std::os::unix::fs::symlink(&dest, &path).unwrap();
         let mut old = fs::File::open(&path).unwrap();
         let new_settings = "{\"amp.showCosts\":false}\n";
-        save_global(&path, Some("{}\n"), new_settings).unwrap();
+        let destination = global_destination(&path).unwrap();
+        save_global(&path, &destination, Some("{}\n"), new_settings).unwrap();
         assert!(path.is_symlink());
         assert_eq!(fs::read_to_string(&dest).unwrap(), new_settings);
         let mut old_text = String::new();
@@ -216,7 +254,7 @@ mod tests {
         assert_eq!(old_text, "{}\n");
 
         assert!(matches!(
-            save_global(&path, Some("{}\n"), "not published"),
+            save_global(&path, &destination, Some("{}\n"), "not published"),
             Err(McpError::AmpSettingsChanged { .. })
         ));
         assert_eq!(fs::read_to_string(dest).unwrap(), new_settings);

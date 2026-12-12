@@ -228,6 +228,14 @@ fn config_file_key(path: &Path) -> String {
     path_to_slash_string(path)
 }
 
+fn managed_file_key(client: McpClient, path: &Path, scope: InstallScope) -> Result<String> {
+    if client == McpClient::Amp && scope == InstallScope::Global {
+        return amp_settings::global_destination(path)
+            .map(|destination| config_file_key(&destination));
+    }
+    Ok(config_file_key(path))
+}
+
 fn json_section_key(client: McpClient) -> &'static str {
     match client {
         McpClient::Claude | McpClient::Cursor | McpClient::Pi | McpClient::Antigravity => {
@@ -707,6 +715,7 @@ enum ClientDocument {
         value: JsonValue,
         snapshot: Option<String>,
         project_amp: Option<ProjectAmpSettings>,
+        global_amp: Option<PathBuf>,
     },
     Toml(DocumentMut),
 }
@@ -716,10 +725,13 @@ impl ClientDocument {
         let project_amp = (client == McpClient::Amp && scope == InstallScope::Project)
             .then(|| ProjectAmpSettings::open(workspace))
             .transpose()?;
+        let global_amp = (client == McpClient::Amp && scope == InstallScope::Global)
+            .then(|| amp_settings::global_destination(path))
+            .transpose()?;
         let raw = if let Some(project) = &project_amp {
             project.read()?
-        } else if client == McpClient::Amp {
-            amp_settings::read_global(path)?
+        } else if let Some(destination) = &global_amp {
+            amp_settings::read_global(path, destination)?
         } else if path.exists() {
             Some(xx::file::read_to_string(path)?)
         } else {
@@ -751,7 +763,18 @@ impl ClientDocument {
             value,
             snapshot,
             project_amp,
+            global_amp,
         })
+    }
+
+    fn file_key(&self, path: &Path) -> String {
+        match self {
+            Self::Json {
+                global_amp: Some(destination),
+                ..
+            } => config_file_key(destination),
+            _ => config_file_key(path),
+        }
     }
 
     fn get_entry_hash(&self, client: McpClient, server: &str) -> Option<String> {
@@ -826,6 +849,7 @@ impl ClientDocument {
         if let Self::Json {
             snapshot,
             project_amp,
+            global_amp,
             ..
         } = self
             && client == McpClient::Amp
@@ -833,7 +857,14 @@ impl ClientDocument {
             if let Some(project) = project_amp {
                 return project.save(snapshot.as_deref(), &rendered);
             }
-            return amp_settings::save_global(path, snapshot.as_deref(), &rendered);
+            if let Some(destination) = global_amp {
+                return amp_settings::save_global(
+                    path,
+                    destination,
+                    snapshot.as_deref(),
+                    &rendered,
+                );
+            }
         }
         if let Some(parent) = path.parent() {
             xx::file::mkdirp(parent)?;
@@ -875,11 +906,11 @@ pub fn sync_mcps_with_roots(
         }
         // Also include any client whose config path has previously managed entries so removals prune cleanly.
         for &client in McpClient::VARIANTS {
-            if let Some(path) = resolve_client_config_path(client, scope, workspace_dir, roots) {
-                let key = config_file_key(&path);
-                if state.managed.get(&key).is_some_and(|m| !m.is_empty()) {
-                    active_clients.insert(client);
-                }
+            if let Some(path) = resolve_client_config_path(client, scope, workspace_dir, roots)
+                && let Ok(key) = managed_file_key(client, &path, scope)
+                && state.managed.get(&key).is_some_and(|m| !m.is_empty())
+            {
+                active_clients.insert(client);
             }
         }
     }
@@ -906,7 +937,7 @@ pub fn sync_mcps_with_roots(
             continue;
         };
 
-        let file_key = config_file_key(&config_path);
+        let file_key = managed_file_key(client, &config_path, scope)?;
         let path_display = config_path.display().to_string();
         let mut desired_for_client: BTreeMap<String, (JsonValue, String)> = BTreeMap::new();
         let mut rejected = BTreeMap::new();
@@ -958,6 +989,9 @@ pub fn sync_mcps_with_roots(
             }
         }
         let mut doc = ClientDocument::load(client, &config_path, scope, workspace_dir)?;
+        if doc.file_key(&config_path) != file_key {
+            return Err(McpError::AmpSettingsChanged { path: config_path });
+        }
         let mut dirty = false;
         let managed_map = state.managed.entry(file_key.clone()).or_default();
 
@@ -1173,7 +1207,9 @@ pub(crate) fn inspect_client_targets(
             };
 
             let path_str = path.display().to_string();
-            let file_key = config_file_key(path);
+            let file_key = doc_res
+                .as_ref()
+                .map_or_else(|_| config_file_key(path), |doc| doc.file_key(path));
             let managed_prev = state
                 .managed
                 .get(&file_key)
@@ -1911,6 +1947,39 @@ mod tests {
         assert_eq!(value["amp.mcpServers"]["filesystem"]["command"], "npx");
         let state = read_sync_state(workspace, InstallScope::Project).unwrap();
         assert!(!state.managed[&config_file_key(&settings)].contains_key("docs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amp_global_initializes_dangling_links_and_does_not_prune_a_retargeted_file() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let settings = roots.xdg_config_home.join("amp/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let old_target = settings.with_file_name("dotfiles.json");
+        let new_target = settings.with_file_name("other.json");
+        std::os::unix::fs::symlink("dotfiles.json", &settings).unwrap();
+        let scope = InstallScope::Global;
+        let sync = || sync_mcps_with_roots(workspace, scope, &roots, SyncMcpOptions::default());
+        write_mcp_manifest(workspace, &sample_manifest(vec![McpClient::Amp])).unwrap();
+        assert!(sync().unwrap().ok);
+        assert!(settings.is_symlink());
+        let original = fs::read_to_string(&old_target).unwrap();
+
+        fs::remove_file(&settings).unwrap();
+        fs::write(&new_target, &original).unwrap();
+        std::os::unix::fs::symlink("other.json", &settings).unwrap();
+        write_mcp_manifest(workspace, &McpManifest::default()).unwrap();
+        assert!(sync().unwrap().ok);
+        assert_eq!(fs::read_to_string(&new_target).unwrap(), original);
+
+        fs::remove_file(&settings).unwrap();
+        std::os::unix::fs::symlink("dotfiles.json", &settings).unwrap();
+        assert!(sync().unwrap().ok);
+        let value: JsonValue =
+            serde_json::from_str(&fs::read_to_string(old_target).unwrap()).unwrap();
+        assert!(value["amp.mcpServers"].as_object().unwrap().is_empty());
     }
 
     #[test]
