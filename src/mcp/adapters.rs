@@ -495,14 +495,17 @@ fn render_json_entry(
                         ),
                     );
                 }
-                if let Some(cwd) = &cfg.cwd {
-                    obj.insert("cwd".to_string(), JsonValue::String(cwd.clone()));
-                }
                 if !cfg.env.is_empty() {
                     obj.insert("env".to_string(), string_map_to_json(&cfg.env, false));
                 }
             }
             McpTransport::Http | McpTransport::Sse => {
+                if transport == McpTransport::Sse {
+                    obj.insert(
+                        "transport".to_string(),
+                        JsonValue::String("sse".to_string()),
+                    );
+                }
                 if let Some(url) = &cfg.url {
                     obj.insert("url".to_string(), JsonValue::String(url.clone()));
                 }
@@ -1628,20 +1631,21 @@ mod tests {
             amp_project["amp.mcpServers"]["user-custom"]["command"],
             "my-amp-mcp"
         );
-        // Stdio entry with command, args, cwd, env (${ENV_VAR} preserved).
+        // Stdio entry with command, args, env (${ENV_VAR} preserved); Amp's schema rejects `cwd`.
         assert_eq!(
             amp_project["amp.mcpServers"]["filesystem"]["command"],
             "npx"
         );
-        assert_eq!(
-            amp_project["amp.mcpServers"]["filesystem"]["cwd"],
-            "/tmp/work"
+        assert!(
+            amp_project["amp.mcpServers"]["filesystem"]
+                .get("cwd")
+                .is_none()
         );
         assert_eq!(
             amp_project["amp.mcpServers"]["filesystem"]["env"]["FS_TOKEN"],
             "${FS_TOKEN}"
         );
-        // HTTP entry with url + headers, no "type" field.
+        // HTTP entry with url + headers, no "type" or "transport" field.
         assert_eq!(
             amp_project["amp.mcpServers"]["docs"]["url"],
             "https://example.com/mcp"
@@ -1651,11 +1655,17 @@ mod tests {
             "Bearer ${DOCS_TOKEN}"
         );
         assert!(amp_project["amp.mcpServers"]["docs"].get("type").is_none());
-        // SSE entry with url + headers, no "type" field.
+        assert!(
+            amp_project["amp.mcpServers"]["docs"]
+                .get("transport")
+                .is_none()
+        );
+        // SSE entry with url + headers + explicit "transport": "sse", no "type" field.
         assert_eq!(
             amp_project["amp.mcpServers"]["linear"]["url"],
             "https://mcp.linear.app/sse"
         );
+        assert_eq!(amp_project["amp.mcpServers"]["linear"]["transport"], "sse");
         assert_eq!(
             amp_project["amp.mcpServers"]["linear"]["headers"]["Authorization"],
             "Bearer ${LINEAR_TOKEN}"
