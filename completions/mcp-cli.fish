@@ -10,7 +10,7 @@ end
 
 set _usage_spec_mcp_cli 'name mcp-cli
 bin mcp-cli
-version "0.1.0"
+version "0.2.0"
 about "Declarative MCP server manager (mcp-cli.toml) across coding-agent clients with interactive TUI"
 long_about #"""
 Declarative MCP server manager across coding-agent clients.
