@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -69,16 +70,6 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: artifacts
         run: sha256sum *.tar.gz > SHA256SUMS
-      - name: Generate and sign Packslip manifest
-        uses: jdx/packslip@v1
-        with:
-          artifacts: artifacts/*.tar.gz
-          bin: ${{ env.BIN_NAME }}
-          output: artifacts/packslip.sigstore.json
-          resources: |
-            completion/bash=archive:completions/mcp-cli.bash
-            completion/zsh=archive:completions/_mcp-cli
-            completion/fish=archive:completions/mcp-cli.fish
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -86,7 +77,15 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/SHA256SUMS
-            artifacts/packslip.sigstore.json
+      - name: Generate and sign Packslip manifest
+        uses: jdx/packslip@v1
+        with:
+          artifacts: artifacts/*.tar.gz
+          bin: ${{ env.BIN_NAME }}
+          resources: |
+            completion/bash=archive:completions/mcp-cli.bash
+            completion/zsh=archive:completions/_mcp-cli
+            completion/fish=archive:completions/mcp-cli.fish
 
   homebrew:
     name: Update Homebrew Tap
