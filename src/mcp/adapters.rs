@@ -11,7 +11,8 @@ use crate::env;
 use crate::error::{McpError, Result};
 use crate::mcp::amp_settings::{self, ProjectAmpSettings};
 use crate::mcp::config::{
-    dedup_clients, read_mcp_manifest, substitute_url_placeholders, validate_mcp_server,
+    dedup_clients, normalize_server, read_mcp_manifest, substitute_url_placeholders,
+    validate_mcp_server,
 };
 use crate::mcp::path_to_slash_string;
 use crate::mcp::redact::{
@@ -279,7 +280,8 @@ pub(super) fn validate_amp_autosync(
 ) -> Result<()> {
     // Amp is never an auto-detected default; only the manifest can opt into it here.
     if cfg.enabled && server_targets(cfg, &manifest.targets).contains(&McpClient::Amp) {
-        check_amp_server(name, cfg, validate_mcp_server(name, cfg)?)?;
+        let cfg = normalize_server(cfg);
+        check_amp_server(name, &cfg, validate_mcp_server(name, &cfg)?)?;
     }
     Ok(())
 }
@@ -1996,6 +1998,32 @@ mod tests {
     }
 
     #[test]
+    fn amp_add_validates_the_normalized_stdio_config() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let result = crate::mcp::add_mcp_with_roots(
+            workspace,
+            InstallScope::Project,
+            "docs",
+            McpServerConfig {
+                command: Some("echo".into()),
+                cwd: Some("  ".into()),
+                targets: Some(vec![McpClient::Amp]),
+                ..Default::default()
+            },
+            true,
+            &McpClientRoots::for_test(workspace),
+        )
+        .unwrap();
+        assert!(result.sync_report.unwrap().ok);
+        assert!(
+            read_mcp_manifest(workspace).unwrap().unwrap().servers["docs"]
+                .cwd
+                .is_none()
+        );
+    }
+
+    #[test]
     fn amp_url_validation_accepts_long_marker_like_paths() {
         let cfg = McpServerConfig {
             url: Some(format!(
@@ -2279,6 +2307,39 @@ mod tests {
         let value: JsonValue =
             serde_json::from_str(&fs::read_to_string(old_target).unwrap()).unwrap();
         assert!(value["amp.mcpServers"].as_object().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amp_global_will_not_replace_a_project_settings_file() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path();
+        let roots = McpClientRoots::for_test(workspace);
+        let settings = workspace.join(".amp/settings.json");
+        let global = roots.xdg_config_home.join("amp/settings.json");
+        let sync =
+            |scope| sync_mcps_with_roots(workspace, scope, &roots, SyncMcpOptions::default());
+        write_mcp_manifest(workspace, &sample_manifest(vec![McpClient::Amp])).unwrap();
+        assert!(sync(InstallScope::Project).unwrap().ok);
+        let original = fs::read(&settings).unwrap();
+
+        fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&settings, &global).unwrap();
+        assert!(matches!(
+            sync(InstallScope::Global),
+            Err(McpError::AmpGlobalProjectDestination { .. })
+        ));
+        assert_eq!(fs::read(&settings).unwrap(), original);
+        assert!(global.is_symlink());
+
+        write_mcp_manifest(workspace, &McpManifest::default()).unwrap();
+        assert!(
+            sync(InstallScope::Project)
+                .unwrap()
+                .actions
+                .iter()
+                .any(|action| action.action == McpSyncActionKind::Pruned)
+        );
     }
 
     #[cfg(unix)]

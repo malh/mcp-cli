@@ -73,6 +73,7 @@ pub(crate) enum WorkerOutcome {
         summary: String,
         scope: InstallScope,
         snapshot: McpSnapshot,
+        sync_report: Option<McpSyncReport>,
     },
     Synced {
         report: McpSyncReport,
@@ -163,11 +164,12 @@ fn handle_request(req: WorkerRequest) -> WorkerOutcome {
             name,
             config,
         } => match add_mcp_with_roots(&cwd, scope, &name, config, true, &roots) {
-            Ok(_) => match collect_snapshot(&refresh_cwd, refresh_scope, &roots) {
+            Ok(result) => match collect_snapshot(&refresh_cwd, refresh_scope, &roots) {
                 Ok(snapshot) => WorkerOutcome::Mutated {
                     summary: format!("Added MCP server \"{name}\" ({scope})"),
                     scope: refresh_scope,
                     snapshot,
+                    sync_report: result.sync_report,
                 },
                 Err(message) => WorkerOutcome::Failed {
                     for_form: true,
@@ -195,11 +197,12 @@ fn handle_request(req: WorkerRequest) -> WorkerOutcome {
             true,
             &roots,
         ) {
-            Ok(_) => match collect_snapshot(&cwd, scope, &roots) {
+            Ok(result) => match collect_snapshot(&cwd, scope, &roots) {
                 Ok(snapshot) => WorkerOutcome::Mutated {
                     summary: format!("Updated MCP server \"{new_name}\" ({scope})"),
                     scope,
                     snapshot,
+                    sync_report: result.sync_report,
                 },
                 Err(message) => WorkerOutcome::Failed {
                     for_form: true,
@@ -217,11 +220,12 @@ fn handle_request(req: WorkerRequest) -> WorkerOutcome {
             roots,
             name,
         } => match remove_mcp_with_roots(&cwd, scope, &name, true, &roots) {
-            Ok(_) => match collect_snapshot(&cwd, scope, &roots) {
+            Ok(result) => match collect_snapshot(&cwd, scope, &roots) {
                 Ok(snapshot) => WorkerOutcome::Mutated {
                     summary: format!("Removed MCP server \"{name}\" ({scope})"),
                     scope,
                     snapshot,
+                    sync_report: result.sync_report,
                 },
                 Err(message) => WorkerOutcome::Failed {
                     for_form: false,
@@ -240,13 +244,14 @@ fn handle_request(req: WorkerRequest) -> WorkerOutcome {
             name,
             enabled,
         } => match set_mcp_enabled_with_roots(&cwd, scope, &name, enabled, true, &roots) {
-            Ok(_) => match collect_snapshot(&cwd, scope, &roots) {
+            Ok(result) => match collect_snapshot(&cwd, scope, &roots) {
                 Ok(snapshot) => {
                     let verb = if enabled { "Enabled" } else { "Disabled" };
                     WorkerOutcome::Mutated {
                         summary: format!("{verb} MCP server \"{name}\""),
                         scope,
                         snapshot,
+                        sync_report: result.sync_report,
                     }
                 }
                 Err(message) => WorkerOutcome::Failed {
@@ -308,5 +313,61 @@ fn handle_request(req: WorkerRequest) -> WorkerOutcome {
                 result,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::config::write_mcp_manifest;
+    use crate::mcp::types::McpClient;
+
+    #[test]
+    fn mutation_keeps_snapshot_and_failed_amp_sync_report() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_path_buf();
+        let mut manifest = McpManifest {
+            targets: vec![McpClient::Amp],
+            ..Default::default()
+        };
+        manifest.servers.insert(
+            "invalid".into(),
+            McpServerConfig {
+                command: Some("echo".into()),
+                cwd: Some("/tmp".into()),
+                ..Default::default()
+            },
+        );
+        write_mcp_manifest(&cwd, &manifest).unwrap();
+        let roots = McpClientRoots::for_test(&cwd);
+        let outcome = handle_request(WorkerRequest::AddMcp {
+            refresh_cwd: cwd.clone(),
+            cwd,
+            scope: InstallScope::Project,
+            refresh_scope: InstallScope::Project,
+            roots,
+            name: "valid".into(),
+            config: McpServerConfig {
+                command: Some("echo".into()),
+                ..Default::default()
+            },
+        });
+        let WorkerOutcome::Mutated {
+            snapshot,
+            sync_report: Some(report),
+            ..
+        } = outcome
+        else {
+            panic!("expected the committed mutation and its sync report");
+        };
+        assert!(snapshot.manifest.servers.contains_key("valid"));
+        assert!(!report.ok);
+        assert!(report.actions.iter().any(|action| {
+            action.server == "invalid"
+                && action
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cwd"))
+        }));
     }
 }

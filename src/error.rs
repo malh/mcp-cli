@@ -150,6 +150,13 @@ pub enum McpError {
     )]
     AmpLiteralCredential { server: String, key: String },
 
+    #[error("Cannot sync global Amp settings to the project settings path {}", path.display())]
+    #[diagnostic(
+        code(mcp::sync::amp_global_project_destination),
+        help("Use separate settings files for project and global Amp sync")
+    )]
+    AmpGlobalProjectDestination { path: PathBuf },
+
     #[error("Amp settings changed while syncing: {}", path.display())]
     #[diagnostic(
         code(mcp::sync::amp_settings_changed),

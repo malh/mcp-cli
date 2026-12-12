@@ -162,7 +162,19 @@ impl ProjectAmpSettings {
 }
 
 pub(super) fn global_destination(path: &Path) -> Result<PathBuf> {
-    canonicalize_allow_missing(path, &mut 40)
+    let destination = canonicalize_allow_missing(path, &mut 40)?;
+    // Project and global sync have independent ledgers and must not replace the same file.
+    if destination
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(JSON))
+        && destination
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case(DIRECTORY))
+    {
+        return Err(McpError::AmpGlobalProjectDestination { path: destination });
+    }
+    Ok(destination)
 }
 
 fn canonicalize_allow_missing(path: &Path, links: &mut u32) -> Result<PathBuf> {

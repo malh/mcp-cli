@@ -9,7 +9,7 @@ use crate::mcp::config::validate_mcp_server;
 use crate::mcp::parse_key_value_pairs;
 use crate::mcp::types::{
     InstallScope, McpClient, McpListReport, McpManifest, McpProbeResult, McpServerConfig,
-    McpServerSummary, McpSyncActionKind, McpTransport,
+    McpServerSummary, McpSyncActionKind, McpSyncReport, McpTransport,
 };
 
 use super::TuiOptions;
@@ -317,6 +317,16 @@ pub(crate) struct McpApp {
     pub(crate) should_quit: bool,
     next_probe_id: u64,
     worker: WorkerHandle,
+}
+
+fn amp_rejection(report: &McpSyncReport) -> Option<&str> {
+    report
+        .actions
+        .iter()
+        .find(|action| {
+            action.client == McpClient::Amp && action.action == McpSyncActionKind::Skipped
+        })
+        .and_then(|action| action.detail.as_deref())
 }
 
 impl McpApp {
@@ -785,6 +795,7 @@ impl McpApp {
                     summary,
                     scope,
                     snapshot,
+                    sync_report,
                 } => {
                     if matches!(self.modal, ModalState::McpForm(_)) {
                         self.modal = ModalState::None;
@@ -792,8 +803,14 @@ impl McpApp {
                     if scope == self.active_scope {
                         self.apply_snapshot(snapshot);
                     }
-                    self.status_is_error = false;
-                    self.status_message = summary;
+                    let failed = sync_report.as_ref().filter(|report| !report.ok);
+                    self.status_is_error = failed.is_some();
+                    self.status_message = if let Some(report) = failed {
+                        let detail = amp_rejection(report).unwrap_or("client sync needs attention");
+                        format!("{summary}; {detail}")
+                    } else {
+                        summary
+                    };
                 }
                 WorkerOutcome::Synced { report, snapshot } => {
                     if report.scope == self.active_scope {
@@ -821,16 +838,8 @@ impl McpApp {
                             )
                         })
                         .count();
-                    let rejection = report
-                        .actions
-                        .iter()
-                        .find(|action| {
-                            action.client == McpClient::Amp
-                                && action.action == McpSyncActionKind::Skipped
-                        })
-                        .and_then(|action| action.detail.as_deref());
                     self.status_is_error = !report.ok;
-                    self.status_message = if let Some(detail) = rejection {
+                    self.status_message = if let Some(detail) = amp_rejection(&report) {
                         format!("MCP sync: {changed} change(s); {detail}")
                     } else if conflicts > 0 {
                         format!("MCP sync: {changed} change(s), {conflicts} conflict(s)")

@@ -193,7 +193,7 @@ pub(crate) fn dedup_clients(clients: &[McpClient]) -> Vec<McpClient> {
     out
 }
 
-fn normalize_server(cfg: &McpServerConfig) -> McpServerConfig {
+pub(super) fn normalize_server(cfg: &McpServerConfig) -> McpServerConfig {
     let command = cfg
         .command
         .as_deref()
