@@ -186,6 +186,8 @@ jobs:
     name: Update Homebrew Tap
     needs: publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Check Homebrew tap token
         id: check
@@ -197,19 +199,50 @@ jobs:
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/download-artifact@v8
-        if: steps.check.outputs.enabled == 'true'
-        with:
-          path: artifacts
-          merge-multiple: true
       - uses: actions/checkout@v7
         if: steps.check.outputs.enabled == 'true'
         with:
           repository: ${{ github.repository_owner }}/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
-      - name: Render Homebrew formula
+      - name: Protect newer Homebrew formula versions
+        id: version
         if: steps.check.outputs.enabled == 'true'
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          def semver(value):
+              match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?', value)
+              if not match:
+                  raise SystemExit(f'Unrecognized Homebrew version: {value!r}')
+              major, minor, patch, pre = match.groups()
+              identifiers = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                                  for part in pre.split('.')) if pre else ()
+              return int(major), int(minor), int(patch), pre is None, identifiers
+
+          candidate = os.environ['RELEASE_TAG'].removeprefix('v')
+          formula = Path('tap/Formula') / (os.environ['BIN_NAME'] + '.rb')
+          if formula.exists():
+              versions = re.findall(r'^\s*version "([^"\n]+)"\s*$', formula.read_text(), re.MULTILINE)
+              if len(versions) != 1:
+                  raise SystemExit('Expected one explicit version in the Homebrew formula')
+              current = versions[0]
+              if semver(current) > semver(candidate):
+                  print(f'Skipping Homebrew: {current} is newer than {candidate}')
+                  raise SystemExit(0)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print('update=true', file=out)
+          PY
+      - uses: actions/download-artifact@v8
+        if: steps.version.outputs.update == 'true'
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Render Homebrew formula
+        if: steps.version.outputs.update == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -262,13 +295,14 @@ jobs:
           end
           EOF
       - name: Commit and push formula
-        if: steps.check.outputs.enabled == 'true'
+        if: steps.version.outputs.update == 'true'
         working-directory: tap
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "Formula/${BIN_NAME}.rb"
           git diff --cached --quiet || git commit -m "chore(${BIN_NAME}): update formula to ${RELEASE_TAG}"
+          # Never force-push. If the tap advanced after the version check, rerun this job.
           git push
 
   crates:
