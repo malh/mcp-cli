@@ -26,7 +26,9 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEY_TOKENS.iter().any(|tok| upper.contains(tok))
         || upper
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| part != "PATH" && part.contains("PAT"))
+            .any(|part| {
+                part != "PATHEXT" && part.strip_suffix("PATH").unwrap_or(part).contains("PAT")
+            })
 }
 
 /// Whether a sensitive Amp value is empty or supplied by a single reference.
@@ -306,7 +308,14 @@ mod tests {
             assert_eq!(value, MASK);
             assert!(warning);
         }
-        for key in ["PATH", "NODE_PATH"] {
+        for key in [
+            "PATH",
+            "NODE_PATH",
+            "PYTHONPATH",
+            "CLASSPATH",
+            "GOPATH",
+            "PATHEXT",
+        ] {
             assert_eq!(
                 redact_value(key, "/usr/bin", false),
                 ("/usr/bin".into(), false)
