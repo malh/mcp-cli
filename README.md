@@ -160,6 +160,12 @@ If you have `mise` and `usage` installed, regenerate the Usage spec, completions
 mise run render
 ```
 
+### Releases
+
+Configure `RELEASE_PLZ_TOKEN` with repository Contents and Pull requests write access so release PR updates trigger CI. Without it, release PR creation is skipped. Tags drive versioning; crates.io publishing is optional and uses `CARGO_REGISTRY_TOKEN`.
+
+If a tag was created but no Release run started, dispatch **Release** with the existing tag. If a run already started, check which destinations published and rerun failed jobs rather than moving the tag.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
