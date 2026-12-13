@@ -44,7 +44,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-tempfile = "3"
 thiserror = "2"
 toml = { version = "1", features = ["preserve_order"] }
 toml_edit = "0.25"
@@ -59,6 +58,7 @@ libc = "0.2"
 
 [dev-dependencies]
 pretty_assertions = "1"
+tempfile = "3"
 usage-parser = { package = "usage-lib", version = "7" }
 usage-rs = { version = "7", features = ["test", "completions", "diagnostics"] }
 
